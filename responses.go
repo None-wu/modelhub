@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -190,6 +193,60 @@ func collectInputTools(in *resRequest) {
 			in.Tools = append(in.Tools, it.Tools...)
 		}
 	}
+}
+
+// resContentText 从 message content 里取出首段非空文本，兼容 string 与分片数组两种写法。
+func resContentText(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return str
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		for _, p := range parts {
+			if strings.TrimSpace(p.Text) != "" {
+				return p.Text
+			}
+		}
+	}
+	return ""
+}
+
+// responsesSessionKey 为上游派生稳定的会话标识。Codex 的请求体里没有 session 字段，
+// 只能拿"首条用户消息"当锚点：同一对话的多轮请求锚点不变，就能复用同一个上游
+// Session-Id；否则每次请求都被上游当成新会话，很快撞上 "New session request rate
+// exceeded" 限流，客户端表现为响应失败 / 反复断连。
+func responsesSessionKey(in *resRequest) string {
+	anchor := ""
+	var items []resInputItem
+	if json.Unmarshal(in.Input, &items) == nil {
+		for _, it := range items {
+			if it.Type != "" && it.Type != "message" {
+				continue
+			}
+			if it.Role != "user" {
+				continue
+			}
+			if t := resContentText(it.Content); strings.TrimSpace(t) != "" {
+				anchor = t
+				break
+			}
+		}
+	}
+	if anchor == "" {
+		anchor = in.Instructions
+	}
+	if strings.TrimSpace(anchor) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("modelhub-session|" + anchor))
+	return hex.EncodeToString(sum[:16])
 }
 
 // responsesMessages 把 Responses 的 instructions + input 转成 chat messages。
@@ -410,6 +467,9 @@ type respCall struct {
 
 // respEmitter 负责把上游增量翻译成 Responses 事件（流式）或一次性响应对象。
 type respEmitter struct {
+	// mu 保护对客户端的写操作：缓冲期心跳 goroutine 与判定后的事件下发可能并发。
+	mu sync.Mutex
+
 	w       io.Writer
 	fl      http.Flusher
 	model   string
@@ -446,6 +506,8 @@ func newRespEmitter(model string, w io.Writer, fl http.Flusher) *respEmitter {
 }
 
 func (e *respEmitter) emit(event string, obj map[string]any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.w == nil {
 		e.pending = append(e.pending, respEvent{event: event, obj: obj})
 		return
@@ -462,12 +524,85 @@ func (e *respEmitter) emit(event string, obj map[string]any) {
 
 // attach 绑定客户端输出并补发此前缓冲的事件（流式场景在判定完成后再调用）。
 func (e *respEmitter) attach(w io.Writer, fl http.Flusher) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.w, e.fl = w, fl
 	pending := e.pending
 	e.pending = nil
 	for _, ev := range pending {
-		e.emit(ev.event, ev.obj)
+		b, err := json.Marshal(ev.obj)
+		if err != nil {
+			continue
+		}
+		_, _ = fmt.Fprintf(e.w, "event: %s\ndata: %s\n\n", ev.event, string(b))
 	}
+	if e.fl != nil {
+		e.fl.Flush()
+	}
+}
+
+// startKeepalive 在"上游生成中、事件仍在内层缓冲"的静默窗口里周期性写 SSE 注释行，
+// 让连接持续有字节流动。否则整轮上游耗时（含 thinking）期间客户端收不到任何数据，
+// Codex 会按空闲超时判定断线并重连。返回的 stop 必须在下发真实事件前调用。
+func (e *respEmitter) startKeepalive(w io.Writer, fl http.Flusher, every time.Duration) func() {
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tk := time.NewTicker(every)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-tk.C:
+				e.mu.Lock()
+				if e.w == nil {
+					_, _ = fmt.Fprint(w, ": keepalive\n\n")
+					if fl != nil {
+						fl.Flush()
+					}
+				}
+				e.mu.Unlock()
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(stopCh) })
+		wg.Wait()
+	}
+}
+
+// writeSSEFail 在流式连接已开始（响应头已发出）后报告上游失败，避免再写一次状态码。
+func writeSSEFail(w io.Writer, fl http.Flusher, model, msg string) {
+	id := "resp_" + randHex(12)
+	created := time.Now().Unix()
+	base := map[string]any{
+		"id": id, "object": "response", "created_at": created, "model": model,
+		"output": []any{},
+	}
+	send := func(event string, status string, withErr bool) {
+		obj := make(map[string]any, len(base)+2)
+		for k, v := range base {
+			obj[k] = v
+		}
+		obj["status"] = status
+		if withErr {
+			obj["error"] = map[string]any{"code": "upstream_error", "message": msg}
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, string(b))
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	send("response.created", "in_progress", false)
+	send("response.failed", "failed", true)
 }
 
 // responseObj 组装 Responses 的响应对象（不同 status 共用同一骨架）。
@@ -798,6 +933,8 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	// 桌面版可能把工具藏在 input 的 additional_tools item 里，先并进顶层工具表。
 	collectInputTools(&in)
+	// 同一对话的多轮请求要落到同一个上游会话，否则每次都被算作新会话并被限流。
+	sessionKey := responsesSessionKey(&in)
 	targetID, upstream, ok := resolveModel(in.Model)
 	if !ok {
 		writeErr(w, 404, "没有可用上游能处理模型 "+in.Model+"（先在面板里启用上游并刷新模型）")
@@ -838,7 +975,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	// runUpstream 执行一次上游请求，事件先缓冲在内存里（不直接写给客户端），
 	// 以便在"只回文本、零工具调用"时丢弃本轮结果并重放。
-	runUpstream := func(forceTools bool) (*respEmitter, string, error) {
+	runUpstream := func(forceTools bool, em *respEmitter) (*respEmitter, string, error) {
 		p := payload
 		if forceTools {
 			clone := make(map[string]any, len(payload))
@@ -858,6 +995,10 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Header.Set("content-type", "application/json")
 		req.Header.Set("accept", "text/event-stream, application/json")
+		if sessionKey != "" {
+			// devecoTransport 会据此复用同一个上游 Session-Id。
+			req.Header.Set("X-ModelHub-Session", sessionKey)
+		}
 		setAuth(req.Header, t)
 
 		resp, err := targetClient(t).Do(req)
@@ -870,7 +1011,6 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 			return nil, snippet(b), fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 
-		em := newRespEmitter(in.Model, nil, nil)
 		em.routes = routes
 		em.start()
 
@@ -925,10 +1065,37 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	em, streamErr, err := runUpstream(false)
+
+	// 流式请求立刻发出响应头并开启心跳：事件要等上游整轮结束才判定是否重放，
+	// 这段时间里若一个字节都不写，Codex 会按空闲超时判成断连。
+	var fl http.Flusher
+	streamStarted := false
+	stopKeepalive := func() {}
+	if in.Stream {
+		h := w.Header()
+		h.Set("content-type", "text/event-stream; charset=utf-8")
+		h.Set("cache-control", "no-cache")
+		h.Set("connection", "keep-alive")
+		h.Set("x-accel-buffering", "no")
+		w.WriteHeader(200)
+		fl, _ = w.(http.Flusher)
+		if fl != nil {
+			fl.Flush()
+		}
+		streamStarted = true
+		// 借首个 emitter 的互斥锁串行化心跳写；attach 前一定先停心跳。
+		stopKeepalive = newRespEmitter(in.Model, nil, nil).startKeepalive(w, fl, 3*time.Second)
+	}
+
+	em, streamErr, err := runUpstream(false, newRespEmitter(in.Model, nil, nil))
 	if err != nil {
+		stopKeepalive()
 		markTargetError(t.ID, err.Error())
 		recordUsage(t.ID, upstream, false, in.Stream, time.Since(start), 0, 0)
+		if streamStarted {
+			writeSSEFail(w, fl, in.Model, "上游请求失败: "+err.Error())
+			return
+		}
 		writeErr(w, 502, "上游请求失败: "+err.Error())
 		return
 	}
@@ -939,23 +1106,21 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	retried := false
 	if streamErr == "" && len(tools) > 0 && len(em.calls) == 0 &&
 		strings.TrimSpace(em.text.String()) != "" && !toolChoiceDisabled(in.ToolChoice) {
-		if em2, e2, err2 := runUpstream(true); err2 == nil && e2 == "" && len(em2.calls) > 0 {
+		if em2, e2, err2 := runUpstream(true, newRespEmitter(in.Model, nil, nil)); err2 == nil && e2 == "" && len(em2.calls) > 0 {
 			em, streamErr, retried = em2, "", true
 		}
 	}
 
+	stopKeepalive()
+
 	if streamErr != "" {
 		markTargetError(t.ID, "上游返回错误事件")
 		recordUsage(t.ID, upstream, false, in.Stream, time.Since(start), 0, 0)
-		if in.Stream {
-			h := w.Header()
-			h.Set("content-type", "text/event-stream; charset=utf-8")
-			h.Set("cache-control", "no-cache")
-			h.Set("x-accel-buffering", "no")
-			w.WriteHeader(200)
-			fl, _ := w.(http.Flusher)
-			em.attach(w, fl)
+		if !streamStarted {
+			writeErr(w, 502, "上游返回错误事件: "+streamErr)
+			return
 		}
+		em.attach(w, fl)
 		em.fail(streamErr)
 		return
 	}
@@ -966,13 +1131,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		log.Printf("responses: 模型 %s 仅回文本未调工具，已用 tool_choice=required 重放并取得工具调用", upstream)
 	}
 
-	if in.Stream {
-		h := w.Header()
-		h.Set("content-type", "text/event-stream; charset=utf-8")
-		h.Set("cache-control", "no-cache")
-		h.Set("x-accel-buffering", "no")
-		w.WriteHeader(200)
-		fl, _ := w.(http.Flusher)
+	if streamStarted {
 		em.attach(w, fl)
 		em.finishStream()
 		return
