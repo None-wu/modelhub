@@ -186,14 +186,10 @@ ModelHub 每次「重新发现」会按 provider 逐个登记成独立上游（I
 - DevEco 的 access token 由其自身 CLI 刷新链路续期，ModelHub 只复用。
 - 订阅类凭据跨客户端使用存在 ToS 风险，仅限本人本机自用，不要对外提供 API。
 
-## 构建
+## 构建注意
 
-```
-set GOTOOLCHAIN=local
-go build -o modelhub.exe .
-```
-
-`ui.html` 通过 `//go:embed ui.html` 打进二进制，改完面板必须重新编译，否则页面还是旧的。
+- `ui.html` 通过 `//go:embed ui.html` 打进二进制，改完面板必须重新编译，否则页面还是旧的。
+- embed 在编译期完成，产物单文件即可分发，运行期不需要带上 `ui.html`。
 
 ## GUI 客户端接入（参考 cc-switch）
 
