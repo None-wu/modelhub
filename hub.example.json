@@ -1,0 +1,32 @@
+{
+  "listen": "127.0.0.1:9400",
+  "apiKeys": [
+    "hub-0000000000000000"
+  ],
+  "adminKey": "adm-0000000000000000",
+  "logRequests": false,
+  "targets": [
+    {
+      "id": "deveco",
+      "name": "DevEco Code (华为 MaaS)",
+      "kind": "deveco",
+      "baseUrl": "https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2",
+      "apiKey": "deveco-local-login",
+      "enabled": true,
+      "discovered": true
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek 官方",
+      "kind": "openai",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKey": "sk-REPLACE_WITH_YOUR_KEY",
+      "enabled": true
+    }
+  ],
+  "aliases": {
+    "gpt-5.1-codex-max": "deveco/DeepSeek-V4.1-Flash-1017",
+    "claude-sonnet-5": "deepseek/deepseek-chat"
+  },
+  "codexFallback": "deveco/DeepSeek-V4.1-Flash-1017"
+}

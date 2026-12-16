@@ -1,0 +1,698 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// 本文件实现 OpenAI Responses API 兼容层（Codex 桌面版 / CLI 走这个协议）。
+// 做法：把 Responses 请求翻译成内部 chat/completions 调上游，再把结果包装回
+// Responses 的事件流（SSE）或一次性 JSON。只覆盖文本 + 函数调用（工具）两类输出。
+
+type resTool struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+	Function    *struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
+}
+
+type resInputItem struct {
+	Type      string          `json:"type"`
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	Name      string          `json:"name"`
+	Arguments string          `json:"arguments"`
+	CallID    string          `json:"call_id"`
+	Output    json.RawMessage `json:"output"`
+}
+
+type resRequest struct {
+	Model           string          `json:"model"`
+	Instructions    string          `json:"instructions"`
+	Input           json.RawMessage `json:"input"`
+	Stream          bool            `json:"stream"`
+	MaxOutputTokens int             `json:"max_output_tokens"`
+	Temperature     *float64        `json:"temperature"`
+	TopP            *float64        `json:"top_p"`
+	Tools           []resTool       `json:"tools"`
+	ToolChoice      json.RawMessage `json:"tool_choice"`
+	ParallelTool    *bool           `json:"parallel_tool_calls"`
+}
+
+// resText 从 Responses 的 content 里抽出纯文本与图片地址。
+func resText(raw json.RawMessage) (string, []string) {
+	t := strings.TrimSpace(string(raw))
+	if t == "" || t == "null" {
+		return "", nil
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s, nil
+	}
+	var parts []struct {
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return t, nil
+	}
+	var b strings.Builder
+	var imgs []string
+	for _, p := range parts {
+		switch p.Type {
+		case "input_text", "output_text", "text", "summary_text", "":
+			b.WriteString(p.Text)
+		case "input_image", "image_url":
+			if u := jsonURL(p.ImageURL); u != "" {
+				imgs = append(imgs, u)
+			}
+		}
+	}
+	return b.String(), imgs
+}
+
+// jsonURL 兼容 image_url 是字符串或 {url:...} 两种写法。
+func jsonURL(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var o struct {
+		URL string `json:"url"`
+	}
+	if json.Unmarshal(raw, &o) == nil {
+		return o.URL
+	}
+	return ""
+}
+
+// addToolCall 把一条 tool_call 并到最近一条 assistant 消息上。
+func addToolCall(msgs []map[string]any, tc map[string]any) []map[string]any {
+	if n := len(msgs); n > 0 && msgs[n-1]["role"] == "assistant" {
+		cur, _ := msgs[n-1]["tool_calls"].([]any)
+		msgs[n-1]["tool_calls"] = append(cur, tc)
+		return msgs
+	}
+	return append(msgs, map[string]any{
+		"role":       "assistant",
+		"content":    "",
+		"tool_calls": []any{tc},
+	})
+}
+
+// responsesMessages 把 Responses 的 instructions + input 转成 chat messages。
+func responsesMessages(in *resRequest) []map[string]any {
+	var msgs []map[string]any
+	if s := strings.TrimSpace(in.Instructions); s != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": s})
+	}
+	raw := strings.TrimSpace(string(in.Input))
+	if raw == "" || raw == "null" {
+		return msgs
+	}
+	var single string
+	if json.Unmarshal(in.Input, &single) == nil {
+		return append(msgs, map[string]any{"role": "user", "content": single})
+	}
+	var items []resInputItem
+	if err := json.Unmarshal(in.Input, &items); err != nil {
+		return append(msgs, map[string]any{"role": "user", "content": raw})
+	}
+	for _, it := range items {
+		switch it.Type {
+		case "", "message":
+			role := "user"
+			switch it.Role {
+			case "assistant":
+				role = "assistant"
+			case "system", "developer":
+				role = "system"
+			}
+			text, imgs := resText(it.Content)
+			if len(imgs) == 0 {
+				if strings.TrimSpace(text) == "" {
+					continue
+				}
+				msgs = append(msgs, map[string]any{"role": role, "content": text})
+				continue
+			}
+			parts := []any{}
+			if text != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": text})
+			}
+			for _, u := range imgs {
+				parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": u}})
+			}
+			msgs = append(msgs, map[string]any{"role": role, "content": parts})
+		case "function_call":
+			callID := it.CallID
+			if callID == "" {
+				callID = "call_" + randHex(8)
+			}
+			msgs = addToolCall(msgs, map[string]any{
+				"id":   callID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      it.Name,
+					"arguments": it.Arguments,
+				},
+			})
+		case "function_call_output":
+			out, _ := resText(it.Output)
+			msgs = append(msgs, map[string]any{
+				"role":         "tool",
+				"tool_call_id": it.CallID,
+				"content":      out,
+			})
+		default:
+			// reasoning / item_reference / web_search_call 等：上游 chat 协议无法表达，忽略。
+		}
+	}
+	return msgs
+}
+
+// responsesTools 把 Responses 的扁平工具定义转成 chat 的嵌套 function 定义。
+func responsesTools(in *resRequest) []map[string]any {
+	var out []map[string]any
+	for _, t := range in.Tools {
+		if t.Type != "" && t.Type != "function" {
+			continue // web_search / local_shell 这类托管工具不转发
+		}
+		name, desc, params := t.Name, t.Description, t.Parameters
+		if t.Function != nil {
+			if name == "" {
+				name = t.Function.Name
+			}
+			if desc == "" {
+				desc = t.Function.Description
+			}
+			if len(params) == 0 {
+				params = t.Function.Parameters
+			}
+		}
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		var schema any = map[string]any{"type": "object", "properties": map[string]any{}}
+		if len(params) > 0 {
+			_ = json.Unmarshal(params, &schema)
+		}
+		out = append(out, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        name,
+				"description": desc,
+				"parameters":  schema,
+			},
+		})
+	}
+	return out
+}
+
+// chatToolChoice 把 Responses 的 tool_choice 转成 chat 的写法。
+func chatToolChoice(raw json.RawMessage) any {
+	t := strings.TrimSpace(string(raw))
+	if t == "" || t == "null" {
+		return nil
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var o struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if json.Unmarshal(raw, &o) != nil {
+		return nil
+	}
+	name := o.Name
+	if name == "" {
+		name = o.Function.Name
+	}
+	if name == "" {
+		return nil
+	}
+	return map[string]any{"type": "function", "function": map[string]any{"name": name}}
+}
+
+// ---------------- 输出组装 ----------------
+
+type respCall struct {
+	ItemID string
+	CallID string
+	Name   string
+	Args   strings.Builder
+}
+
+// respEmitter 负责把上游增量翻译成 Responses 事件（流式）或一次性响应对象。
+type respEmitter struct {
+	w       io.Writer
+	fl      http.Flusher
+	model   string
+	id      string
+	created int64
+
+	textID      string
+	textStarted bool
+	text        strings.Builder
+
+	calls     map[int]*respCall
+	callOrder []int
+	usageIn   int
+	usageOut  int
+}
+
+func newRespEmitter(model string, w io.Writer, fl http.Flusher) *respEmitter {
+	return &respEmitter{
+		w: w, fl: fl, model: model,
+		id:      "resp_" + randHex(12),
+		created: time.Now().Unix(),
+		textID:  "msg_" + randHex(12),
+		calls:   map[int]*respCall{},
+	}
+}
+
+func (e *respEmitter) emit(event string, obj map[string]any) {
+	if e.w == nil {
+		return
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(e.w, "event: %s\ndata: %s\n\n", event, string(b))
+	if e.fl != nil {
+		e.fl.Flush()
+	}
+}
+
+// responseObj 组装 Responses 的响应对象（不同 status 共用同一骨架）。
+func (e *respEmitter) responseObj(status string, output []any) map[string]any {
+	var usage any
+	if status == "completed" {
+		usage = map[string]any{
+			"input_tokens":          e.usageIn,
+			"input_tokens_details":  map[string]any{"cached_tokens": 0},
+			"output_tokens":         e.usageOut,
+			"output_tokens_details": map[string]any{"reasoning_tokens": 0},
+			"total_tokens":          e.usageIn + e.usageOut,
+		}
+	}
+	if output == nil {
+		output = []any{}
+	}
+	return map[string]any{
+		"id":                  e.id,
+		"object":              "response",
+		"created_at":          e.created,
+		"status":              status,
+		"model":               e.model,
+		"output":              output,
+		"parallel_tool_calls": true,
+		"tool_choice":         "auto",
+		"tools":               []any{},
+		"instructions":        nil,
+		"error":               nil,
+		"incomplete_details":  nil,
+		"metadata":            map[string]any{},
+		"usage":               usage,
+	}
+}
+
+func (e *respEmitter) textItem(status string) map[string]any {
+	return map[string]any{
+		"id":     e.textID,
+		"type":   "message",
+		"role":   "assistant",
+		"status": status,
+		"content": []any{map[string]any{
+			"type":        "output_text",
+			"text":        e.text.String(),
+			"annotations": []any{},
+		}},
+	}
+}
+
+func (e *respEmitter) callItem(c *respCall, status string) map[string]any {
+	return map[string]any{
+		"id":        c.ItemID,
+		"type":      "function_call",
+		"status":    status,
+		"call_id":   c.CallID,
+		"name":      c.Name,
+		"arguments": c.Args.String(),
+	}
+}
+
+// start 发出 response.created / in_progress。
+func (e *respEmitter) start() {
+	e.emit("response.created", map[string]any{"type": "response.created", "response": e.responseObj("in_progress", nil)})
+	e.emit("response.in_progress", map[string]any{"type": "response.in_progress", "response": e.responseObj("in_progress", nil)})
+}
+
+// textDelta 增量文本：按需先补 output_item.added / content_part.added。
+func (e *respEmitter) textDelta(s string) {
+	if s == "" {
+		return
+	}
+	if !e.textStarted {
+		e.textStarted = true
+		e.emit("response.output_item.added", map[string]any{
+			"type": "response.output_item.added", "output_index": 0,
+			"item": map[string]any{
+				"id": e.textID, "type": "message", "role": "assistant",
+				"status": "in_progress", "content": []any{},
+			},
+		})
+		e.emit("response.content_part.added", map[string]any{
+			"type": "response.content_part.added", "item_id": e.textID,
+			"output_index": 0, "content_index": 0,
+			"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+		})
+	}
+	e.text.WriteString(s)
+	e.emit("response.output_text.delta", map[string]any{
+		"type": "response.output_text.delta", "item_id": e.textID,
+		"output_index": 0, "content_index": 0, "delta": s,
+	})
+}
+
+// callDelta 累积工具调用增量（上游按 index 分片下发 name / arguments）。
+func (e *respEmitter) callDelta(idx int, id, name, args string) {
+	c, ok := e.calls[idx]
+	if !ok {
+		c = &respCall{ItemID: "fc_" + randHex(12)}
+		e.calls[idx] = c
+		e.callOrder = append(e.callOrder, idx)
+	}
+	if id != "" && c.CallID == "" {
+		c.CallID = id
+	}
+	if name != "" && c.Name == "" {
+		c.Name = name
+	}
+	if args != "" {
+		c.Args.WriteString(args)
+	}
+}
+
+// output 汇总已完成状态下的 output 数组（文本项在前，工具调用在后）。
+func (e *respEmitter) output() []any {
+	var out []any
+	if e.textStarted || e.text.Len() > 0 {
+		out = append(out, e.textItem("completed"))
+	}
+	for _, idx := range e.callOrder {
+		c := e.calls[idx]
+		if c == nil || c.Name == "" {
+			continue
+		}
+		out = append(out, e.callItem(c, "completed"))
+	}
+	return out
+}
+
+// finishStream 收尾并按 Responses 事件序列回放。
+func (e *respEmitter) finishStream() {
+	if e.textStarted {
+		e.emit("response.output_text.done", map[string]any{
+			"type": "response.output_text.done", "item_id": e.textID,
+			"output_index": 0, "content_index": 0, "text": e.text.String(),
+		})
+		e.emit("response.content_part.done", map[string]any{
+			"type": "response.content_part.done", "item_id": e.textID,
+			"output_index": 0, "content_index": 0,
+			"part": map[string]any{"type": "output_text", "text": e.text.String(), "annotations": []any{}},
+		})
+		e.emit("response.output_item.done", map[string]any{
+			"type": "response.output_item.done", "output_index": 0, "item": e.textItem("completed"),
+		})
+	}
+	next := 0
+	if e.textStarted {
+		next = 1
+	}
+	for _, idx := range e.callOrder {
+		c := e.calls[idx]
+		if c == nil || c.Name == "" {
+			continue
+		}
+		if c.CallID == "" {
+			c.CallID = "call_" + randHex(8)
+		}
+		item := e.callItem(c, "in_progress")
+		delete(item, "arguments")
+		item["arguments"] = ""
+		e.emit("response.output_item.added", map[string]any{
+			"type": "response.output_item.added", "output_index": next, "item": item,
+		})
+		e.emit("response.output_item.done", map[string]any{
+			"type": "response.output_item.done", "output_index": next, "item": e.callItem(c, "completed"),
+		})
+		next++
+	}
+	e.emit("response.completed", map[string]any{
+		"type": "response.completed", "response": e.responseObj("completed", e.output()),
+	})
+}
+
+func (e *respEmitter) fail(msg string) {
+	if e.w == nil {
+		return
+	}
+	e.emit("error", map[string]any{"type": "error", "code": "upstream_error", "message": msg})
+}
+
+// ---------------- 上游增量解析 ----------------
+
+type chatChunkChoice struct {
+	Delta struct {
+		Content          string `json:"content"`
+		ReasoningContent string `json:"reasoning_content"`
+		ToolCalls        []struct {
+			Index    int    `json:"index"`
+			ID       string `json:"id"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		} `json:"tool_calls"`
+	} `json:"delta"`
+	Message struct {
+		Content          string `json:"content"`
+		ReasoningContent string `json:"reasoning_content"`
+		ToolCalls        []struct {
+			Index    int    `json:"index"`
+			ID       string `json:"id"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		} `json:"tool_calls"`
+	} `json:"message"`
+	FinishReason string `json:"finish_reason"`
+}
+
+type chatChunk struct {
+	Choices []chatChunkChoice `json:"choices"`
+	Usage   struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+	Error json.RawMessage `json:"error"`
+}
+
+// consume 吸收一个上游分片（SSE 增量块或一次性 message）。
+func (e *respEmitter) consume(ch *chatChunk) bool {
+	if len(ch.Error) > 0 && string(ch.Error) != "null" {
+		return false
+	}
+	for _, c := range ch.Choices {
+		if c.Delta.Content != "" {
+			e.textDelta(c.Delta.Content)
+		}
+		for _, tc := range c.Delta.ToolCalls {
+			e.callDelta(tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments)
+		}
+		if c.Message.Content != "" {
+			e.textDelta(c.Message.Content)
+		}
+		for _, tc := range c.Message.ToolCalls {
+			e.callDelta(tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments)
+		}
+	}
+	if ch.Usage.PromptTokens > 0 {
+		e.usageIn = ch.Usage.PromptTokens
+	}
+	if ch.Usage.CompletionTokens > 0 {
+		e.usageOut = ch.Usage.CompletionTokens
+	}
+	return true
+}
+
+// ---------------- HTTP ----------------
+
+// handleResponses 提供 POST /v1/responses，供 Codex 桌面版 / CLI 使用。
+func handleResponses(w http.ResponseWriter, r *http.Request) {
+	var in resRequest
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, "请求解析失败: "+err.Error())
+		return
+	}
+	targetID, upstream, ok := resolveModel(in.Model)
+	if !ok {
+		writeErr(w, 404, "没有可用上游能处理模型 "+in.Model+"（先在面板里启用上游并刷新模型）")
+		return
+	}
+	t := findTargetMu(targetID)
+	if t == nil {
+		writeErr(w, 500, "上游 "+targetID+" 已不存在")
+		return
+	}
+
+	payload := map[string]any{
+		"model":    upstream,
+		"messages": responsesMessages(&in),
+		"stream":   true,
+	}
+	if in.MaxOutputTokens > 0 {
+		payload["max_tokens"] = in.MaxOutputTokens
+	}
+	if in.Temperature != nil {
+		payload["temperature"] = *in.Temperature
+	}
+	if in.TopP != nil {
+		payload["top_p"] = *in.TopP
+	}
+	if tools := responsesTools(&in); len(tools) > 0 {
+		payload["tools"] = tools
+		if tc := chatToolChoice(in.ToolChoice); tc != nil {
+			payload["tool_choice"] = tc
+		}
+		if in.ParallelTool != nil {
+			payload["parallel_tool_calls"] = *in.ParallelTool
+		}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		writeErr(w, 500, "重编码请求失败: "+err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatURL(t), strings.NewReader(string(body)))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("accept", "text/event-stream, application/json")
+	setAuth(req.Header, t)
+
+	start := time.Now()
+	resp, err := targetClient(t).Do(req)
+	if err != nil {
+		markTargetError(t.ID, err.Error())
+		recordUsage(t.ID, upstream, false, false, time.Since(start), 0, 0)
+		writeErr(w, 502, "上游请求失败: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		markTargetError(t.ID, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		recordUsage(t.ID, upstream, false, false, time.Since(start), 0, 0)
+		writeErr(w, resp.StatusCode, snippet(b))
+		return
+	}
+
+	var em *respEmitter
+	if in.Stream {
+		h := w.Header()
+		h.Set("content-type", "text/event-stream; charset=utf-8")
+		h.Set("cache-control", "no-cache")
+		h.Set("x-accel-buffering", "no")
+		w.WriteHeader(200)
+		fl, _ := w.(http.Flusher)
+		em = newRespEmitter(in.Model, w, fl)
+		em.start()
+	} else {
+		em = newRespEmitter(in.Model, nil, nil)
+	}
+
+	isSSE := strings.Contains(resp.Header.Get("content-type"), "text/event-stream")
+	streamErr := ""
+	if isSSE {
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload == "" || payload == "[DONE]" {
+				continue
+			}
+			var ch chatChunk
+			if json.Unmarshal([]byte(payload), &ch) != nil {
+				continue
+			}
+			if !em.consume(&ch) {
+				streamErr = snippet([]byte(payload))
+				break
+			}
+		}
+	} else {
+		// 部分上游（DevEco 等）直接返回一次性 JSON 或 SSE 藏在普通 content-type 里。
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		var ch chatChunk
+		if json.Unmarshal(b, &ch) == nil && len(ch.Choices) > 0 {
+			if !em.consume(&ch) {
+				streamErr = snippet(b)
+			}
+		} else {
+			agg := aggregateSSE(strings.NewReader(string(b)))
+			if agg.Text != "" {
+				em.textDelta(agg.Text)
+			}
+			em.usageIn = agg.PromptTokens
+			em.usageOut = agg.CompletionTokens
+		}
+	}
+
+	if streamErr != "" {
+		markTargetError(t.ID, "上游返回错误事件")
+		recordUsage(t.ID, upstream, false, in.Stream, time.Since(start), 0, 0)
+		em.fail(streamErr)
+		return
+	}
+	markTargetOK(t.ID)
+	recordUsage(t.ID, upstream, true, in.Stream, time.Since(start), int64(em.usageIn), int64(em.usageOut))
+
+	if in.Stream {
+		em.finishStream()
+		return
+	}
+	writeJSON(w, 200, em.responseObj("completed", em.output()))
+}

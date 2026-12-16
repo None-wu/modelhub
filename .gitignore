@@ -1,0 +1,31 @@
+# ── 运行态配置（含明文 API Key / 本机路径，绝不入版本库）──
+hub.json
+profiles.json
+hub.local.json
+profiles.local.json
+*.modelhub-bak
+
+# ── 构建产物 ──
+*.exe
+/modelhub
+/dist/
+/build/
+
+# ── 备份与临时文件 ──
+*.bak
+*.bak-*
+*.old
+*.orig
+*~
+*.tmp
+*.log
+logs/
+temp/
+
+# ── 编辑器 / 系统 ──
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
