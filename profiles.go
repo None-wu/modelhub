@@ -366,6 +366,7 @@ var codexFallbackAliases = []string{
 	"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
 	"gpt-6-sol", "gpt-6-terra", "gpt-6-luna", "gpt-6-astra",
 	"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra",
+	"gpt-6.3-sol", "gpt-6.3-astra",
 }
 
 // setCodexFallbackAliases 登记（clear=true 时摘除）Codex 内置名到模型的别名，

@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -85,6 +88,7 @@ type resInputItem struct {
 	Input     json.RawMessage `json:"input"`
 	CallID    string          `json:"call_id"`
 	Output    json.RawMessage `json:"output"`
+	Tools     []resTool       `json:"tools"`
 }
 
 type resRequest struct {
@@ -163,6 +167,29 @@ func addToolCall(msgs []map[string]any, tc map[string]any) []map[string]any {
 		"content":    "",
 		"tool_calls": []any{tc},
 	})
+}
+
+// collectInputTools 兼容桌面版把工具放进 input 的写法。
+// Codex 桌面版部分版本不把工具放在顶层 tools，而是作为 type=additional_tools 的
+// input item 下发（其 tools 里是 namespace 集合）。若只读顶层 tools，上游一个工具都
+// 收不到，模型只能输出纯文本，表现为"只回一句话就结束、从不调用工具"。
+func collectInputTools(in *resRequest) {
+	raw := strings.TrimSpace(string(in.Input))
+	if raw == "" || raw == "null" || !strings.Contains(raw, "additional_tools") {
+		return
+	}
+	var items []struct {
+		Type  string    `json:"type"`
+		Tools []resTool `json:"tools"`
+	}
+	if json.Unmarshal(in.Input, &items) != nil {
+		return
+	}
+	for _, it := range items {
+		if it.Type == "additional_tools" && len(it.Tools) > 0 {
+			in.Tools = append(in.Tools, it.Tools...)
+		}
+	}
 }
 
 // responsesMessages 把 Responses 的 instructions + input 转成 chat messages。
@@ -398,6 +425,14 @@ type respEmitter struct {
 	routes    map[string]toolRoute
 	usageIn   int
 	usageOut  int
+
+	// pending 缓冲已生成但尚未写给客户端的事件，用于"先判定再决定是否重放"的场景。
+	pending []respEvent
+}
+
+type respEvent struct {
+	event string
+	obj   map[string]any
 }
 
 func newRespEmitter(model string, w io.Writer, fl http.Flusher) *respEmitter {
@@ -412,6 +447,7 @@ func newRespEmitter(model string, w io.Writer, fl http.Flusher) *respEmitter {
 
 func (e *respEmitter) emit(event string, obj map[string]any) {
 	if e.w == nil {
+		e.pending = append(e.pending, respEvent{event: event, obj: obj})
 		return
 	}
 	b, err := json.Marshal(obj)
@@ -421,6 +457,16 @@ func (e *respEmitter) emit(event string, obj map[string]any) {
 	_, _ = fmt.Fprintf(e.w, "event: %s\ndata: %s\n\n", event, string(b))
 	if e.fl != nil {
 		e.fl.Flush()
+	}
+}
+
+// attach 绑定客户端输出并补发此前缓冲的事件（流式场景在判定完成后再调用）。
+func (e *respEmitter) attach(w io.Writer, fl http.Flusher) {
+	e.w, e.fl = w, fl
+	pending := e.pending
+	e.pending = nil
+	for _, ev := range pending {
+		e.emit(ev.event, ev.obj)
 	}
 }
 
@@ -740,11 +786,18 @@ func (e *respEmitter) consume(ch *chatChunk) bool {
 
 // handleResponses 提供 POST /v1/responses，供 Codex 桌面版 / CLI 使用。
 func handleResponses(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+	if dir := os.Getenv("MODELHUB_DUMP_DIR"); dir != "" && len(body) > 0 {
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "resp_"+time.Now().Format("20060102_150405.000")+".json"), body, 0o644)
+	}
 	var in resRequest
-	if err := decodeBody(r, &in); err != nil {
+	if err := json.Unmarshal(body, &in); err != nil {
 		writeErr(w, 400, "请求解析失败: "+err.Error())
 		return
 	}
+	// 桌面版可能把工具藏在 input 的 additional_tools item 里，先并进顶层工具表。
+	collectInputTools(&in)
 	targetID, upstream, ok := resolveModel(in.Model)
 	if !ok {
 		writeErr(w, 404, "没有可用上游能处理模型 "+in.Model+"（先在面板里启用上游并刷新模型）")
@@ -780,41 +833,139 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 			payload["parallel_tool_calls"] = *in.ParallelTool
 		}
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		writeErr(w, 500, "重编码请求失败: "+err.Error())
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatURL(t), strings.NewReader(string(body)))
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
+
+	// runUpstream 执行一次上游请求，事件先缓冲在内存里（不直接写给客户端），
+	// 以便在"只回文本、零工具调用"时丢弃本轮结果并重放。
+	runUpstream := func(forceTools bool) (*respEmitter, string, error) {
+		p := payload
+		if forceTools {
+			clone := make(map[string]any, len(payload))
+			for k, v := range payload {
+				clone[k] = v
+			}
+			clone["tool_choice"] = "required"
+			p = clone
+		}
+		body, err := json.Marshal(p)
+		if err != nil {
+			return nil, "", err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatURL(t), strings.NewReader(string(body)))
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("accept", "text/event-stream, application/json")
+		setAuth(req.Header, t)
+
+		resp, err := targetClient(t).Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			return nil, snippet(b), fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+
+		em := newRespEmitter(in.Model, nil, nil)
+		em.routes = routes
+		em.start()
+
+		isSSE := strings.Contains(resp.Header.Get("content-type"), "text/event-stream")
+		streamErr := ""
+		if isSSE {
+			sc := bufio.NewScanner(resp.Body)
+			sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if !strings.HasPrefix(line, "data:") {
+					continue
+				}
+				payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				if payload == "" || payload == "[DONE]" {
+					continue
+				}
+				var ch chatChunk
+				if json.Unmarshal([]byte(payload), &ch) != nil {
+					continue
+				}
+				if !em.consume(&ch) {
+					streamErr = snippet([]byte(payload))
+					break
+				}
+			}
+		} else {
+			// 部分上游（DevEco 等）直接返回一次性 JSON 或 SSE 藏在普通 content-type 里。
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+			var ch chatChunk
+			if json.Unmarshal(b, &ch) == nil && len(ch.Choices) > 0 {
+				if !em.consume(&ch) {
+					streamErr = snippet(b)
+				}
+			} else {
+				agg := aggregateSSE(strings.NewReader(string(b)))
+				if agg.Text != "" {
+					em.textDelta(agg.Text)
+				}
+				for i, tc := range agg.ToolCalls {
+					fn, _ := tc["function"].(map[string]any)
+					id, _ := tc["id"].(string)
+					name, _ := fn["name"].(string)
+					args, _ := fn["arguments"].(string)
+					em.callDelta(i, id, name, args)
+				}
+				em.usageIn = agg.PromptTokens
+				em.usageOut = agg.CompletionTokens
+			}
+		}
+		return em, streamErr, nil
 	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream, application/json")
-	setAuth(req.Header, t)
 
 	start := time.Now()
-	resp, err := targetClient(t).Do(req)
+	em, streamErr, err := runUpstream(false)
 	if err != nil {
 		markTargetError(t.ID, err.Error())
-		recordUsage(t.ID, upstream, false, false, time.Since(start), 0, 0)
+		recordUsage(t.ID, upstream, false, in.Stream, time.Since(start), 0, 0)
 		writeErr(w, 502, "上游请求失败: "+err.Error())
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		markTargetError(t.ID, fmt.Sprintf("HTTP %d", resp.StatusCode))
-		recordUsage(t.ID, upstream, false, false, time.Since(start), 0, 0)
-		writeErr(w, resp.StatusCode, snippet(b))
+
+	// 兜底重放：请求带了工具，上游却只输出纯文本、零工具调用就正常结束。
+	// 这种情况客户端只会看到一句话然后任务结束，用 tool_choice=required 强推一次，
+	// 重放仍失败则沿用第一轮结果。
+	retried := false
+	if streamErr == "" && len(tools) > 0 && len(em.calls) == 0 &&
+		strings.TrimSpace(em.text.String()) != "" && !toolChoiceDisabled(in.ToolChoice) {
+		if em2, e2, err2 := runUpstream(true); err2 == nil && e2 == "" && len(em2.calls) > 0 {
+			em, streamErr, retried = em2, "", true
+		}
+	}
+
+	if streamErr != "" {
+		markTargetError(t.ID, "上游返回错误事件")
+		recordUsage(t.ID, upstream, false, in.Stream, time.Since(start), 0, 0)
+		if in.Stream {
+			h := w.Header()
+			h.Set("content-type", "text/event-stream; charset=utf-8")
+			h.Set("cache-control", "no-cache")
+			h.Set("x-accel-buffering", "no")
+			w.WriteHeader(200)
+			fl, _ := w.(http.Flusher)
+			em.attach(w, fl)
+		}
+		em.fail(streamErr)
 		return
 	}
 
-	var em *respEmitter
+	markTargetOK(t.ID)
+	recordUsage(t.ID, upstream, true, in.Stream, time.Since(start), int64(em.usageIn), int64(em.usageOut))
+	if retried {
+		log.Printf("responses: 模型 %s 仅回文本未调工具，已用 tool_choice=required 重放并取得工具调用", upstream)
+	}
+
 	if in.Stream {
 		h := w.Header()
 		h.Set("content-type", "text/event-stream; charset=utf-8")
@@ -822,74 +973,15 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		h.Set("x-accel-buffering", "no")
 		w.WriteHeader(200)
 		fl, _ := w.(http.Flusher)
-		em = newRespEmitter(in.Model, w, fl)
-		em.routes = routes
-		em.start()
-	} else {
-		em = newRespEmitter(in.Model, nil, nil)
-		em.routes = routes
-	}
-
-	isSSE := strings.Contains(resp.Header.Get("content-type"), "text/event-stream")
-	streamErr := ""
-	if isSSE {
-		sc := bufio.NewScanner(resp.Body)
-		sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if payload == "" || payload == "[DONE]" {
-				continue
-			}
-			var ch chatChunk
-			if json.Unmarshal([]byte(payload), &ch) != nil {
-				continue
-			}
-			if !em.consume(&ch) {
-				streamErr = snippet([]byte(payload))
-				break
-			}
-		}
-	} else {
-		// 部分上游（DevEco 等）直接返回一次性 JSON 或 SSE 藏在普通 content-type 里。
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-		var ch chatChunk
-		if json.Unmarshal(b, &ch) == nil && len(ch.Choices) > 0 {
-			if !em.consume(&ch) {
-				streamErr = snippet(b)
-			}
-		} else {
-			agg := aggregateSSE(strings.NewReader(string(b)))
-			if agg.Text != "" {
-				em.textDelta(agg.Text)
-			}
-			for i, tc := range agg.ToolCalls {
-				fn, _ := tc["function"].(map[string]any)
-				id, _ := tc["id"].(string)
-				name, _ := fn["name"].(string)
-				args, _ := fn["arguments"].(string)
-				em.callDelta(i, id, name, args)
-			}
-			em.usageIn = agg.PromptTokens
-			em.usageOut = agg.CompletionTokens
-		}
-	}
-
-	if streamErr != "" {
-		markTargetError(t.ID, "上游返回错误事件")
-		recordUsage(t.ID, upstream, false, in.Stream, time.Since(start), 0, 0)
-		em.fail(streamErr)
-		return
-	}
-	markTargetOK(t.ID)
-	recordUsage(t.ID, upstream, true, in.Stream, time.Since(start), int64(em.usageIn), int64(em.usageOut))
-
-	if in.Stream {
+		em.attach(w, fl)
 		em.finishStream()
 		return
 	}
 	writeJSON(w, 200, em.responseObj("completed", em.output()))
 }
+
+// toolChoiceDisabled 判断调用方是否明确禁止使用工具。
+func toolChoiceDisabled(raw json.RawMessage) bool {
+	return strings.Contains(string(raw), `"none"`)
+}
+
