@@ -213,4 +213,4 @@ GUI 客户端同样不经过本地代理，而是直接改写客户端自己的�
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。
+本项目仅限个人使用；禁止商用，如需商用请联系版权持有人获取授权。详见 [LICENSE](LICENSE)。
