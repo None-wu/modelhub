@@ -329,7 +329,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 502, "上游返回错误: "+agg.Err)
 			return
 		}
-		if agg.Text == "" && agg.Reasoning == "" && agg.Finish == "" {
+		if agg.Text == "" && agg.Reasoning == "" && agg.Finish == "" && len(agg.ToolCalls) == 0 {
 			markTargetError(t.ID, "上游返回空内容")
 			recordUsage(t.ID, upstream, false, false, time.Since(start), 0, 0)
 			writeErr(w, 502, "上游返回空内容，通常是模型服务限流或过载，请稍后重试")
@@ -341,9 +341,16 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 		if agg.Reasoning != "" {
 			msg["reasoning_content"] = agg.Reasoning
 		}
+		if len(agg.ToolCalls) > 0 {
+			msg["tool_calls"] = agg.ToolCalls
+		}
 		finish := agg.Finish
 		if finish == "" {
-			finish = "stop"
+			if len(agg.ToolCalls) > 0 {
+				finish = "tool_calls"
+			} else {
+				finish = "stop"
+			}
 		}
 		writeJSON(w, 200, map[string]any{
 			"id":      "chatcmpl-hub-" + randHex(10),
@@ -379,6 +386,17 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
+// aggToolCall 上游 tool_calls 增量（按 index 分片下发）。
+type aggToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
 // aggResult SSE 聚合结果。
 type aggResult struct {
 	Text         string
@@ -386,6 +404,7 @@ type aggResult struct {
 	Finish       string
 	Model        string
 	Err          string
+	ToolCalls    []map[string]any
 	PromptTokens     int
 	CompletionTokens int
 }
@@ -395,12 +414,14 @@ type aggChunk struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Delta struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
+			Content          string        `json:"content"`
+			ReasoningContent string        `json:"reasoning_content"`
+			ToolCalls        []aggToolCall `json:"tool_calls"`
 		} `json:"delta"`
 		Message struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
+			Content          string        `json:"content"`
+			ReasoningContent string        `json:"reasoning_content"`
+			ToolCalls        []aggToolCall `json:"tool_calls"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -414,6 +435,33 @@ type aggChunk struct {
 func aggregateSSE(rd io.Reader) aggResult {
 	var out aggResult
 	var raw strings.Builder
+	// 工具调用按 index 累积，name/arguments 都可能被切成多片。
+	type callSlot struct {
+		id, name string
+		args     strings.Builder
+	}
+	slots := map[int]*callSlot{}
+	var order []int
+	addCalls := func(tcs []aggToolCall) {
+		for _, tc := range tcs {
+			idx := tc.Index
+			s, ok := slots[idx]
+			if !ok {
+				s = &callSlot{}
+				slots[idx] = s
+				order = append(order, idx)
+			}
+			if tc.ID != "" && s.id == "" {
+				s.id = tc.ID
+			}
+			if tc.Function.Name != "" && s.name == "" {
+				s.name = tc.Function.Name
+			}
+			if tc.Function.Arguments != "" {
+				s.args.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
 	consume := func(chunk aggChunk) {
 		if chunk.Model != "" {
 			out.Model = chunk.Model
@@ -427,6 +475,8 @@ func aggregateSSE(rd io.Reader) aggResult {
 			if ch.Delta.ReasoningContent == "" && ch.Message.ReasoningContent != "" {
 				out.Reasoning += ch.Message.ReasoningContent
 			}
+			addCalls(ch.Delta.ToolCalls)
+			addCalls(ch.Message.ToolCalls)
 			if ch.FinishReason != "" {
 				out.Finish = ch.FinishReason
 			}
@@ -463,7 +513,7 @@ func aggregateSSE(rd io.Reader) aggResult {
 		consume(chunk)
 	}
 	// 上游直接返回普通 JSON（非 SSE）时，整段解析一次。
-	if out.Text == "" && out.Reasoning == "" && raw.Len() > 0 {
+	if out.Text == "" && out.Reasoning == "" && len(order) == 0 && raw.Len() > 0 {
 		if msg := sseErrMessage([]byte(raw.String())); msg != "" {
 			out.Err = msg
 		} else {
@@ -472,6 +522,24 @@ func aggregateSSE(rd io.Reader) aggResult {
 				consume(whole)
 			}
 		}
+	}
+	for _, idx := range order {
+		s := slots[idx]
+		if s.name == "" {
+			continue
+		}
+		id := s.id
+		if id == "" {
+			id = "call_" + randHex(8)
+		}
+		out.ToolCalls = append(out.ToolCalls, map[string]any{
+			"id":   id,
+			"type": "function",
+			"function": map[string]any{
+				"name":      s.name,
+				"arguments": s.args.String(),
+			},
+		})
 	}
 	return out
 }

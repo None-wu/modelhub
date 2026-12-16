@@ -15,11 +15,16 @@ import (
 // 做法：把 Responses 请求翻译成内部 chat/completions 调上游，再把结果包装回
 // Responses 的事件流（SSE）或一次性 JSON。只覆盖文本 + 函数调用（工具）两类输出。
 
+// resTool 兼容三种工具写法：顶层 function、namespace 包裹的工具集合、custom（带 grammar 的自由文本工具）。
+// Codex 桌面版下发的就是 namespace 集合（functions / clock / collaboration / mcp__xxx），
+// 若只认顶层 function，会把它所有工具全部过滤掉，模型自然"不能调用工具"。
 type resTool struct {
 	Type        string          `json:"type"`
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	Parameters  json.RawMessage `json:"parameters"`
+	Format      json.RawMessage `json:"format"`
+	Tools       []resTool       `json:"tools"`
 	Function    *struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
@@ -27,12 +32,57 @@ type resTool struct {
 	} `json:"function"`
 }
 
+// toolRoute 记录"扁平化后的上游工具名"到 Responses (namespace, name) 的映射，
+// 用于把上游返回的 tool_call 还原成桌面版认识的 function_call / custom_tool_call。
+type toolRoute struct {
+	Namespace string
+	Name      string
+	Custom    bool
+}
+
+const nsSep = "__"
+
+// qualifyName 把 namespace + 工具名拼成上游能接受的扁平函数名（只含字母数字下划线）。
+func qualifyName(ns, name string) string {
+	if ns == "" {
+		return name
+	}
+	return ns + nsSep + name
+}
+
+// customToolSchema 给 custom（自由文本 + grammar）工具套一层 JSON 参数壳。
+// 上游 chat 协议只认 JSON schema，拿不到 grammar，就用 {"code": string} 承载原始源码。
+func customToolSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"code": map[string]any{
+				"type":        "string",
+				"description": "原始源码文本：直接放要执行的完整代码，不要包成 JSON、不要加引号或代码围栏。",
+			},
+		},
+		"required": []any{"code"},
+	}
+}
+
+// clampDesc 限制单个工具描述长度，避免超长说明（custom exec 的描述上万字）撑爆上游上下文。
+func clampDesc(s string) string {
+	const maxRunes = 6000
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "\n...(描述已截断)"
+}
+
 type resInputItem struct {
 	Type      string          `json:"type"`
 	Role      string          `json:"role"`
 	Content   json.RawMessage `json:"content"`
 	Name      string          `json:"name"`
+	Namespace string          `json:"namespace"`
 	Arguments string          `json:"arguments"`
+	Input     json.RawMessage `json:"input"`
 	CallID    string          `json:"call_id"`
 	Output    json.RawMessage `json:"output"`
 }
@@ -168,11 +218,32 @@ func responsesMessages(in *resRequest) []map[string]any {
 				"id":   callID,
 				"type": "function",
 				"function": map[string]any{
-					"name":      it.Name,
+					"name":      qualifyName(it.Namespace, it.Name),
 					"arguments": it.Arguments,
 				},
 			})
-		case "function_call_output":
+		case "custom_tool_call":
+			// 桌面版把 custom 工具（functions.exec）的调用以原始文本 input 回传，
+			// 这里塞回 {"code": ...} 壳，和出站时的参数结构保持一致。
+			callID := it.CallID
+			if callID == "" {
+				callID = "call_" + randHex(8)
+			}
+			raw := strings.TrimSpace(string(it.Input))
+			var text string
+			if json.Unmarshal(it.Input, &text) != nil {
+				text = raw
+			}
+			args, _ := json.Marshal(map[string]any{"code": text})
+			msgs = addToolCall(msgs, map[string]any{
+				"id":   callID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      qualifyName(it.Namespace, it.Name),
+					"arguments": string(args),
+				},
+			})
+		case "function_call_output", "custom_tool_call_output":
 			out, _ := resText(it.Output)
 			msgs = append(msgs, map[string]any{
 				"role":         "tool",
@@ -186,42 +257,86 @@ func responsesMessages(in *resRequest) []map[string]any {
 	return msgs
 }
 
-// responsesTools 把 Responses 的扁平工具定义转成 chat 的嵌套 function 定义。
-func responsesTools(in *resRequest) []map[string]any {
-	var out []map[string]any
-	for _, t := range in.Tools {
-		if t.Type != "" && t.Type != "function" {
-			continue // web_search / local_shell 这类托管工具不转发
+// responsesTools 把 Responses 的工具定义（含 namespace 集合）摊平成 chat 的 function 列表，
+// 同时返回 toolRoute 反查表，供输出时还原命名空间。
+func responsesTools(in *resRequest) ([]map[string]any, map[string]toolRoute) {
+	out := make([]map[string]any, 0, len(in.Tools))
+	routes := map[string]toolRoute{}
+
+	add := func(ns, name, desc string, params json.RawMessage, custom bool) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
 		}
-		name, desc, params := t.Name, t.Description, t.Parameters
-		if t.Function != nil {
-			if name == "" {
-				name = t.Function.Name
-			}
-			if desc == "" {
-				desc = t.Function.Description
-			}
-			if len(params) == 0 {
-				params = t.Function.Parameters
-			}
-		}
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
+		flat := qualifyName(ns, name)
 		var schema any = map[string]any{"type": "object", "properties": map[string]any{}}
-		if len(params) > 0 {
-			_ = json.Unmarshal(params, &schema)
+		if custom {
+			schema = customToolSchema()
+		} else if len(params) > 0 {
+			var parsed any
+			if json.Unmarshal(params, &parsed) == nil && parsed != nil {
+				schema = parsed
+			}
 		}
 		out = append(out, map[string]any{
 			"type": "function",
 			"function": map[string]any{
-				"name":        name,
-				"description": desc,
+				"name":        flat,
+				"description": clampDesc(desc),
 				"parameters":  schema,
 			},
 		})
+		routes[flat] = toolRoute{Namespace: ns, Name: name, Custom: custom}
 	}
-	return out
+
+	for _, t := range in.Tools {
+		switch t.Type {
+		case "namespace":
+			ns := strings.TrimSpace(t.Name)
+			if ns == "" {
+				continue
+			}
+			for _, st := range t.Tools {
+				name, desc, params := st.Name, st.Description, st.Parameters
+				if st.Function != nil {
+					if name == "" {
+						name = st.Function.Name
+					}
+					if desc == "" {
+						desc = st.Function.Description
+					}
+					if len(params) == 0 {
+						params = st.Function.Parameters
+					}
+				}
+				switch st.Type {
+				case "", "function":
+					add(ns, name, desc, params, false)
+				case "custom":
+					add(ns, name, desc, nil, true)
+				}
+			}
+		case "", "function":
+			name, desc, params := t.Name, t.Description, t.Parameters
+			if t.Function != nil {
+				if name == "" {
+					name = t.Function.Name
+				}
+				if desc == "" {
+					desc = t.Function.Description
+				}
+				if len(params) == 0 {
+					params = t.Function.Parameters
+				}
+			}
+			add("", name, desc, params, false)
+		case "custom":
+			add("", t.Name, t.Description, nil, true)
+		default:
+			continue // web_search / local_shell 这类托管工具不转发
+		}
+	}
+	return out, routes
 }
 
 // chatToolChoice 把 Responses 的 tool_choice 转成 chat 的写法。
@@ -235,9 +350,10 @@ func chatToolChoice(raw json.RawMessage) any {
 		return s
 	}
 	var o struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
-		Function struct {
+		Type      string `json:"type"`
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+		Function  struct {
 			Name string `json:"name"`
 		} `json:"function"`
 	}
@@ -251,16 +367,18 @@ func chatToolChoice(raw json.RawMessage) any {
 	if name == "" {
 		return nil
 	}
-	return map[string]any{"type": "function", "function": map[string]any{"name": name}}
+	return map[string]any{"type": "function", "function": map[string]any{"name": qualifyName(o.Namespace, name)}}
 }
 
 // ---------------- 输出组装 ----------------
 
 type respCall struct {
-	ItemID string
-	CallID string
-	Name   string
-	Args   strings.Builder
+	ItemID    string
+	CallID    string
+	Name      string
+	Namespace string
+	Custom    bool
+	Args      strings.Builder
 }
 
 // respEmitter 负责把上游增量翻译成 Responses 事件（流式）或一次性响应对象。
@@ -277,6 +395,7 @@ type respEmitter struct {
 
 	calls     map[int]*respCall
 	callOrder []int
+	routes    map[string]toolRoute
 	usageIn   int
 	usageOut  int
 }
@@ -352,8 +471,24 @@ func (e *respEmitter) textItem(status string) map[string]any {
 	}
 }
 
+// callItem 组装单条工具调用项：custom 工具走 custom_tool_call（原始文本 input），
+// 其余走 function_call（JSON arguments），两者都带 namespace 让桌面版能定位到工具。
 func (e *respEmitter) callItem(c *respCall, status string) map[string]any {
-	return map[string]any{
+	if c.Custom {
+		item := map[string]any{
+			"id":      c.ItemID,
+			"type":    "custom_tool_call",
+			"status":  status,
+			"call_id": c.CallID,
+			"name":    c.Name,
+			"input":   customInput(c.Args.String()),
+		}
+		if c.Namespace != "" {
+			item["namespace"] = c.Namespace
+		}
+		return item
+	}
+	item := map[string]any{
 		"id":        c.ItemID,
 		"type":      "function_call",
 		"status":    status,
@@ -361,6 +496,34 @@ func (e *respEmitter) callItem(c *respCall, status string) map[string]any {
 		"name":      c.Name,
 		"arguments": c.Args.String(),
 	}
+	if c.Namespace != "" {
+		item["namespace"] = c.Namespace
+	}
+	return item
+}
+
+// customInput 把上游产出的 {"code": "..."} 壳还原成 custom 工具要求的原始文本。
+func customInput(args string) string {
+	s := strings.TrimSpace(args)
+	if s == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(s), &m) == nil {
+		for _, k := range []string{"code", "input", "source", "script", "text"} {
+			if v, ok := m[k].(string); ok {
+				return v
+			}
+		}
+		if len(m) == 1 {
+			for _, v := range m {
+				if sv, ok := v.(string); ok {
+					return sv
+				}
+			}
+		}
+	}
+	return s
 }
 
 // start 发出 response.created / in_progress。
@@ -396,6 +559,25 @@ func (e *respEmitter) textDelta(s string) {
 	})
 }
 
+// applyRoute 把上游返回的扁平函数名还原成 Responses 的 (name, namespace) 与工具种类。
+func (e *respEmitter) applyRoute(c *respCall, flat string) {
+	if r, ok := e.routes[flat]; ok {
+		c.Name, c.Namespace, c.Custom = r.Name, r.Namespace, r.Custom
+		return
+	}
+	// 上游偶尔会把 "__" 换成别的分隔符，宽松再拆一次，避免整条调用被丢。
+	for _, sep := range []string{"__", "."} {
+		if i := strings.Index(flat, sep); i > 0 {
+			ns, name := flat[:i], flat[i+len(sep):]
+			if name != "" {
+				c.Name, c.Namespace = name, ns
+				return
+			}
+		}
+	}
+	c.Name = flat
+}
+
 // callDelta 累积工具调用增量（上游按 index 分片下发 name / arguments）。
 func (e *respEmitter) callDelta(idx int, id, name, args string) {
 	c, ok := e.calls[idx]
@@ -408,7 +590,7 @@ func (e *respEmitter) callDelta(idx int, id, name, args string) {
 		c.CallID = id
 	}
 	if name != "" && c.Name == "" {
-		c.Name = name
+		e.applyRoute(c, name)
 	}
 	if args != "" {
 		c.Args.WriteString(args)
@@ -460,8 +642,13 @@ func (e *respEmitter) finishStream() {
 			c.CallID = "call_" + randHex(8)
 		}
 		item := e.callItem(c, "in_progress")
-		delete(item, "arguments")
-		item["arguments"] = ""
+		if c.Custom {
+			delete(item, "input")
+			item["input"] = ""
+		} else {
+			delete(item, "arguments")
+			item["arguments"] = ""
+		}
 		e.emit("response.output_item.added", map[string]any{
 			"type": "response.output_item.added", "output_index": next, "item": item,
 		})
@@ -583,7 +770,8 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	if in.TopP != nil {
 		payload["top_p"] = *in.TopP
 	}
-	if tools := responsesTools(&in); len(tools) > 0 {
+	tools, routes := responsesTools(&in)
+	if len(tools) > 0 {
 		payload["tools"] = tools
 		if tc := chatToolChoice(in.ToolChoice); tc != nil {
 			payload["tool_choice"] = tc
@@ -635,9 +823,11 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		fl, _ := w.(http.Flusher)
 		em = newRespEmitter(in.Model, w, fl)
+		em.routes = routes
 		em.start()
 	} else {
 		em = newRespEmitter(in.Model, nil, nil)
+		em.routes = routes
 	}
 
 	isSSE := strings.Contains(resp.Header.Get("content-type"), "text/event-stream")
@@ -675,6 +865,13 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 			agg := aggregateSSE(strings.NewReader(string(b)))
 			if agg.Text != "" {
 				em.textDelta(agg.Text)
+			}
+			for i, tc := range agg.ToolCalls {
+				fn, _ := tc["function"].(map[string]any)
+				id, _ := tc["id"].(string)
+				name, _ := fn["name"].(string)
+				args, _ := fn["arguments"].(string)
+				em.callDelta(i, id, name, args)
 			}
 			em.usageIn = agg.PromptTokens
 			em.usageOut = agg.CompletionTokens
