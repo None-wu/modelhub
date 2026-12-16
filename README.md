@@ -1,19 +1,15 @@
 # ModelHub
 
-本机 agent 软件模型统一管理网关。把 DevEco Code 等已登录软件里可用的模型，转成一个本机 OpenAI 兼容接口，
-供 Codex CLI、Claude Code、任何支持自定义 base_url 的程序共用；同时提供面板做上游开关、模型刷新、连通测试和用量统计。
+本机 agent 软件模型统一管理网关：把 DevEco Code 等已登录软件里可用的模型收拢成一份清单，对外提供 OpenAI / Anthropic 兼容接口，
+供 Codex CLI、Claude Code 以及任何支持自定义 base_url 的程序共用；同时提供管理面板，用于上游开关、模型刷新、连通测试和用量统计。
 
-## 它和 CLIProxyAPI 的分工
+## 功能
 
-| 能力 | CLIProxyAPI | ModelHub |
-| --- | --- | --- |
-| 多上游统一出口 | 有 | 有 |
-| 自动采集本机已登录软件的凭据 | 无 | 有（DevEco / Codex / Claude Code / Gemini / opencode 探测） |
-| 直接使用别的 agent 的内置模型 | 无 | 有（DevEco MaaS 适配、opencode 凭据按 provider 拆分接入） |
-| 面板统一开关 / 刷新 / 测试 / 用量 | 仅自身代理配置 | 上游维度 |
-| Anthropic 协议入口 | 有 | 有（非流式） |
-
-结论：CLIProxyAPI 保留也行，但本机这套场景里 ModelHub 已覆盖它，且多了凭据采集与软件侧接入。
+- **统一模型清单**：自动探测本机已登录软件（DevEco / Codex / Claude Code / Gemini / opencode）里可用的模型，按上游统一登记、别名解析与刷新。
+- **兼容接口出口**：`/v1/models`、`/v1/chat/completions`（含 SSE 流式）、`/v1/responses`、`/v1/messages`。
+- **客户端一键接入**：Claude Code、Codex CLI、opencode、通用环境变量脚本，以及 Claude Desktop、VS Code Copilot Chat。
+- **配置档案**：每个客户端可保存多份命名档案，一键切换、字段级回滚。
+- **管理面板**：上游开关 / 刷新 / 测试、用量统计、接入片段复制，单文件内嵌，无外部依赖。
 
 ## 从源码构建与运行
 
@@ -70,15 +66,15 @@ copy hub.example.json hub.json
 - OpenAI 基址：http://127.0.0.1:9400/v1
 - Anthropic 基址：http://127.0.0.1:9400
 
-首次运行生成 `hub.json`，里面的 `apiKeys` 是对外调用 `/v1` 用的 API Key。
+首次运行生成的 `hub.json` 中，`apiKeys` 即对外调用 `/v1` 使用的 API Key。
 
-**面板无需登录**：管理面板与本机管理接口已取消密钥校验（不再需要 adminKey），打开 http://127.0.0.1:9400/ 直接可用。
-`hub.json` 里的 `adminKey` 字段仅为兼容旧配置保留，不再参与鉴权。
-对外开放的 `/v1`、`/v1/responses`、`/v1/messages` 仍要求 API Key（`Authorization: Bearer <API Key>` 或 `x-api-key`）。
+**鉴权范围**：管理面板与本机管理接口不做密钥校验，打开 http://127.0.0.1:9400/ 即可使用；
+`hub.json` 里的 `adminKey` 字段仅为兼容旧配置保留，不参与鉴权。对外开放的 `/v1`、`/v1/responses`、`/v1/messages`
+仍要求 API Key（`Authorization: Bearer <API Key>` 或 `x-api-key`）。
 
 ## 面板
 
-参考 GitHub 上的 Tabler（https://github.com/tabler/tabler）等后台仪表盘 UI Kit 的设计语言重做：
+单文件自绘界面，随二进制一起分发，打开即用：
 
 - 深 / 浅色双主题（右上角切换，localStorage 记忆）
 - 顶部四个指标卡：上游数、可用模型数、请求总数、成功率
@@ -104,7 +100,7 @@ copy hub.example.json hub.json
 
 ## 快速接入 agent 客户端
 
-面板顶部「接入 agent」按钮把上面那一步从"复制片段手工粘贴"变成"点一下直接写好配置文件"：
+面板顶部「接入 agent」按钮可直接写好客户端配置文件，不必复制片段手工粘贴：
 
 | 客户端 | 写入位置 | 写入内容 |
 | --- | --- | --- |
@@ -124,16 +120,17 @@ copy hub.example.json hub.json
 
 对应接口：`GET /api/agents`、`POST /api/agents/{key}/apply`、`POST /api/agents/{key}/rollback`（`key` 取 `claude` / `codex` / `opencode` / `env`）。
 
-## 配置档案切换（模仿 cc-switch）
+## 配置档案切换
 
-cc-switch 的做法是：把每个客户端的「供应商配置」抽象成一份可命名的档案，切换时只把档案里的少数几个字段写进客户端原生配置文件，配置本体仍由客户端自己加载，不经过中间代理。ModelHub 照这个思路补上了档案层：
+把每个客户端的「供应商配置」抽象成一份可命名的档案。切换时只把档案里的少数几个字段写进客户端原生配置文件，
+配置本体仍由客户端自己加载，不经过中间代理：
 
 - 每个客户端（`claude` / `codex` / `opencode` / `env`）可存多份档案：`id`、`name`、`baseUrl`、`apiKey`、`model`、`provider`
 - 内置两份：`original`（接入前的原始配置）与 `modelhub`（指向本网关）
 - 档案存在 `profiles.json`（与 `hub.json` 同目录），记录每个客户端当前生效的 `active` 档案
 - 面板「接入 agent」弹窗里每张客户端卡片下方是档案 chips，点一下就切换，`+` 把当前 live 配置回填成新档案
 
-切换语义（与 cc-switch 一致，只做字段级增量）：
+切换语义（只做字段级增量，不做整文件覆盖）：
 
 | 客户端 | 切到某档案 | 切回 `original` |
 | --- | --- | --- |
@@ -176,7 +173,8 @@ ModelHub 每次「重新发现」会按 provider 逐个登记成独立上游（I
 只认内置映射表里确定 OpenAI 兼容的 provider；遇到未映射的会写进 skipped 提示，可在面板手动加。
 凭据为 OAuth（非 API Key）的 provider 暂不接入。
 
-反过来，opencode 也能当 ModelHub 的客户端：用面板里 opencode 标签页生成的配置，`model` 写 `modelhub/opencode-alibaba-cn/deepseek-v4.1-flash-1214` 这种完整名即可。
+opencode 同样可以作为网关的客户端使用：用面板里 opencode 标签页生成的配置，`model` 写
+`modelhub/opencode-alibaba-cn/deepseek-v4.1-flash-1214` 这种完整名即可。
 
 模型名可以直接写裸名（如 `DeepSeek-V4.1-Flash-1017`），也可以写 `上游ID/模型名` 精确指定。
 
@@ -191,9 +189,9 @@ ModelHub 每次「重新发现」会按 provider 逐个登记成独立上游（I
 - `ui.html` 通过 `//go:embed ui.html` 打进二进制，改完面板必须重新编译，否则页面还是旧的。
 - embed 在编译期完成，产物单文件即可分发，运行期不需要带上 `ui.html`。
 
-## GUI 客户端接入（参考 cc-switch）
+## GUI 客户端接入
 
-cc-switch 的"加入"并不是拉个本地代理，而是**改写各客户端自己的配置文件**。ModelHub 按同样思路补了两个 GUI 目标：
+GUI 客户端同样不经过本地代理，而是直接改写客户端自己的配置文件。ModelHub 支持两个 GUI 目标：
 
 | Key | 目标 | 写入位置 | 写法 |
 | --- | --- | --- | --- |
