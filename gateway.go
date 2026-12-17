@@ -8,37 +8,34 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
 
-// chatURL 拼出上游的 chat completions 地址。
-func chatURL(t *Target) string {
+// versionSuffixRe 识别基址末尾的版本段，例如 /v1、/v2、/v4、/v1beta。
+// 智谱（.../api/paas/v4）、z.ai（.../api/paas/v4）的 OpenAI 兼容端点直接挂在版本段下，
+// 旧逻辑只认 /v1，会把地址拼成 /v4/v1/chat/completions，被上游 404 拒绝。
+var versionSuffixRe = regexp.MustCompile(`/v[0-9]+[a-z0-9]*$`)
+
+// endpointURL 在基址上拼端点名：基址已带版本段时直接追加，未带版本段才补 /v1。
+func endpointURL(t *Target, ep string) string {
 	base := strings.TrimRight(t.BaseURL, "/")
-	if strings.HasSuffix(base, "/chat/completions") {
+	if strings.HasSuffix(base, "/"+ep) {
 		return base
 	}
-	// DevEco MaaS 基址已带版本段（.../maas/v2），直接接 chat/completions
-	if t.Kind == "deveco" {
-		return base + "/chat/completions"
+	// DevEco MaaS 基址已带版本段（.../maas/v2），直接接端点
+	if t.Kind == "deveco" || versionSuffixRe.MatchString(strings.ToLower(base)) {
+		return base + "/" + ep
 	}
-	if strings.HasSuffix(base, "/v1") || strings.Contains(base, "/v1/") {
-		return base + "/chat/completions"
-	}
-	return base + "/v1/chat/completions"
+	return base + "/v1/" + ep
 }
 
+// chatURL 拼出上游的 chat completions 地址。
+func chatURL(t *Target) string { return endpointURL(t, "chat/completions") }
+
 // modelsURL 拼出上游的模型清单地址。
-func modelsURL(t *Target) string {
-	base := strings.TrimRight(t.BaseURL, "/")
-	if strings.HasSuffix(base, "/models") {
-		return base
-	}
-	if strings.HasSuffix(base, "/v1") || strings.Contains(base, "/v1/") {
-		return base + "/models"
-	}
-	return base + "/v1/models"
-}
+func modelsURL(t *Target) string { return endpointURL(t, "models") }
 
 // targetClient 按上游类型选择 HTTP 客户端。
 func targetClient(t *Target) *http.Client {
