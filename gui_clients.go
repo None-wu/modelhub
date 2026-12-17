@@ -97,6 +97,31 @@ type claudeDesktopSlot struct {
 	Context  int
 }
 
+// claudeDesktopBoundModel 从网关别名里读出四个槽位当前真正落到的上游模型，
+// 供面板回显：四槽位指向同一个模型时直接显示该模型，不一致时说明各自不同，
+// 从未接入过（别名缺失）时返回空串，让面板显示“未接入”。
+func claudeDesktopBoundModel() string {
+	c := currentConfig()
+	if c == nil {
+		return ""
+	}
+	first := ""
+	for _, name := range claudeDesktopSlotNames {
+		v := strings.TrimSpace(c.Aliases[name])
+		if v == "" {
+			return ""
+		}
+		if first == "" {
+			first = v
+			continue
+		}
+		if v != first {
+			return "四槽位绑定不一致"
+		}
+	}
+	return first
+}
+
 // claudeDesktopBaseProfile 用当前生效的档案当模板，保证 cowork 白名单、
 // 部署模式开关这类非推理字段和客户端自带的可用档案保持一致。
 // 历史版本从零拼档案，缺这几个键时 Claude Desktop 会启动即退出。

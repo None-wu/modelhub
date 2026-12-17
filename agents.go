@@ -491,7 +491,7 @@ func agentPinnedModel(a agentTarget) string {
 		}
 		return ""
 	case "claude_desktop":
-		return "四槽位（sonnet/opus/fable/haiku）"
+		return claudeDesktopBoundModel()
 	}
 	return ""
 }
