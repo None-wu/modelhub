@@ -742,7 +742,7 @@ function renderAgents(){
       ? '<span class="tag openai">已接入</span>'
       : (a.exists ? '<span class="tag">未接入</span>' : '<span class="tag">无配置文件</span>');
     const btn = a.applied
-      ? `<button class="btn sm primary" onclick="applyAgent('${a.key}')">按所选模型重写</button>` +
+      ? `<button class="btn sm" onclick="applyAgent('${a.key}')">重新写入配置</button>` +
         `<button class="btn sm" onclick="rollbackAgent('${a.key}')">还原配置</button>`
       : `<button class="btn sm primary" onclick="applyAgent('${a.key}')">用所选模型接入</button>`;
     return `<div class="agent-row${a.applied ? ' on' : ''}">
@@ -768,8 +768,29 @@ function modelPicker(a, models, prevPick){
     `<option value="${esc(m)}"${m === cur ? ' selected' : ''}>${esc(m)}</option>`).join('');
   const extra = (cur && !models.includes(cur))
     ? `<option value="${esc(cur)}" selected>${esc(cur)}（当前配置）</option>` : '';
+  // 已接入的客户端：下拉一改就立即重写配置并绑定该模型，无需再点按钮
+  const onchange = a.applied ? ` onchange="pickAgentModel('${a.key}', this.value)"` : '';
+  const hint = a.applied
+    ? '<span class="agent-note">改选即刻生效并绑定</span>'
+    : '<span class="agent-note">选好后点下方按钮接入</span>';
   return `<div class="agent-pick"><label>接入模型</label>` +
-    `<select id="am_${a.key}">${extra}${opts}</select></div>`;
+    `<select id="am_${a.key}"${onchange}>${extra}${opts}</select>${hint}</div>`;
+}
+// pickAgentModel 用于已接入客户端：改选模型后立刻 apply 绑定，失败则回滚显示
+async function pickAgentModel(key, model){
+  if(!model) return;
+  const sel = document.getElementById('am_' + key);
+  if(sel) sel.disabled = true;
+  const r = await api('/api/agents/' + encodeURIComponent(key) + '/apply',
+    {method:'POST', body:{model}});
+  if(!r.ok){
+    toast(errMsg(r, '切换失败'), true);
+    await loadAgents();
+    return;
+  }
+  const d = r.data || {};
+  toast('已绑定 ' + (d.model || model));
+  await loadAgents();
 }
 // profileRow 渲染某个客户端的档案切换条（模仿 cc-switch 的多供应商切换）
 function profileRow(a){
