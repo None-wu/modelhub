@@ -236,6 +236,13 @@ dialog.wide{width:min(720px,94vw)}
 .agent-writes{font-size:11.8px;color:var(--text2)}
 .agent-note{font-size:11.5px;color:var(--text3);line-height:1.55}
 .agent-actions{display:flex;gap:7px;flex-wrap:wrap}
+.agent-pick{display:flex;align-items:center;gap:8px;margin:2px 0 3px}
+.agent-pick label{font-size:11.6px;color:var(--text3);white-space:nowrap}
+.agent-pick select{
+  flex:1;min-width:0;padding:5px 8px;border-radius:8px;font-size:12px;
+  background:var(--surface);color:var(--text);border:1px solid var(--line);
+  font-family:ui-monospace,"Cascadia Code",Consolas,monospace}
+.agent-pick select:focus{outline:none;border-color:var(--brand)}
 .profiles{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 1px}
 .chip{padding:3px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.14);
   background:rgba(255,255,255,.03);color:var(--dim);font-size:11px;cursor:pointer}
@@ -726,23 +733,43 @@ function renderAgents(){
   const box = document.getElementById('agentList');
   const list = (agentData && agentData.agents) || [];
   if(!list.length){ box.innerHTML = '<div class="empty">没有可接入的客户端</div>'; return; }
+  // 记住用户上一次在下拉里的选择，重渲染后不丢
+  const prev = {};
+  box.querySelectorAll('select[id^="am_"]').forEach(s=>{ prev[s.id.slice(3)] = s.value; });
+  const models = (agentData && agentData.models) || [];
   box.innerHTML = list.map(a=>{
     const tag = a.applied
       ? '<span class="tag openai">已接入</span>'
       : (a.exists ? '<span class="tag">未接入</span>' : '<span class="tag">无配置文件</span>');
     const btn = a.applied
-      ? `<button class="btn sm primary" onclick="applyAgent('${a.key}')">重新写入</button>` +
+      ? `<button class="btn sm primary" onclick="applyAgent('${a.key}')">按所选模型重写</button>` +
         `<button class="btn sm" onclick="rollbackAgent('${a.key}')">还原配置</button>`
-      : `<button class="btn sm primary" onclick="applyAgent('${a.key}')">一键接入</button>`;
+      : `<button class="btn sm primary" onclick="applyAgent('${a.key}')">用所选模型接入</button>`;
     return `<div class="agent-row${a.applied ? ' on' : ''}">
       <div class="agent-top"><b>${esc(a.name)}</b>${tag}</div>
       <div class="agent-path">${esc(a.path)}</div>
       <div class="agent-writes">${esc(a.writes)}</div>
       ${a.note ? `<div class="agent-note">${esc(a.note)}</div>` : ''}
+      ${modelPicker(a, models, prev[a.key])}
       ${profileRow(a)}
       <div class="agent-actions">${btn}${a.backup ? '<span class="agent-note">已有备份</span>' : ''}</div>
     </div>`;
   }).join('');
+}
+// modelPicker 渲染"接入用哪个模型"的下拉；客户端自己带模型选择的（opencode / vscode）只显示说明。
+function modelPicker(a, models, prevPick){
+  if(!a.pickModel){
+    const pinned = a.pinned ? ` · 当前 ${esc(a.pinned)}` : '';
+    return `<div class="agent-pick"><label>模型</label>` +
+      `<span class="agent-note">已写入全部 ${models.length} 个模型，在该客户端里直接选${pinned}</span></div>`;
+  }
+  const cur = prevPick || (models.includes(a.pinned) ? a.pinned : '') || (agentData.model || '');
+  const opts = models.map(m=>
+    `<option value="${esc(m)}"${m === cur ? ' selected' : ''}>${esc(m)}</option>`).join('');
+  const extra = (cur && !models.includes(cur))
+    ? `<option value="${esc(cur)}" selected>${esc(cur)}（当前配置）</option>` : '';
+  return `<div class="agent-pick"><label>接入模型</label>` +
+    `<select id="am_${a.key}">${extra}${opts}</select></div>`;
 }
 // profileRow 渲染某个客户端的档案切换条（模仿 cc-switch 的多供应商切换）
 function profileRow(a){
@@ -787,13 +814,16 @@ function errMsg(r, def){
   return def;
 }
 async function applyAgent(key){
-  const r = await api('/api/agents/' + encodeURIComponent(key) + '/apply', {method:'POST'});
+  const sel = document.getElementById('am_' + key);
+  const body = sel && sel.value ? {model: sel.value} : {};
+  const r = await api('/api/agents/' + encodeURIComponent(key) + '/apply', {method:'POST', body});
   if(!r.ok){
     toast((r.data && r.data.error && r.data.error.message) || '写入失败', true);
     return;
   }
   const d = r.data || {};
-  toast('已写入 ' + (d.path || key) + (d.backup ? '（原文已备份）' : ''));
+  toast('已写入 ' + (d.path || key) + (d.model ? ' · 模型 ' + d.model : '') +
+    (d.backup ? '（原文已备份）' : ''));
   await loadAgents();
 }
 async function rollbackAgent(key){

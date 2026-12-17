@@ -147,10 +147,32 @@ func claudeDesktopBaseProfile() map[string]json.RawMessage {
 
 // pickClaudeDesktopSlots 从网关现有模型里挑 4 个填满槽位：
 // 优先 Anthropic 兼容上游，其次华为 MaaS，最后其它；同一上游模型不重复占位。
-func pickClaudeDesktopSlots() []claudeDesktopSlot {
+// pinned 非空时（面板里显式选了模型），四个槽位全部指向该模型。
+func pickClaudeDesktopSlots(pinned string) []claudeDesktopSlot {
 	flat := flattenModels()
 	if len(flat) == 0 {
 		return nil
+	}
+	if p := strings.TrimSpace(pinned); p != "" {
+		up := p
+		if !strings.Contains(p, "/") {
+			// 裸模型名按上游 ID 补全成 target/model，别名反查才稳
+			for _, m := range flat {
+				if m.Model.ID == p {
+					up = m.TargetID + "/" + m.Model.ID
+					break
+				}
+			}
+		}
+		labels := p
+		if i := strings.LastIndex(up, "/"); i >= 0 && i+1 < len(up) {
+			labels = up[i+1:]
+		}
+		out := make([]claudeDesktopSlot, 0, len(claudeDesktopSlotNames))
+		for _, n := range claudeDesktopSlotNames {
+			out = append(out, claudeDesktopSlot{Name: n, Upstream: up, Label: labels})
+		}
+		return out
 	}
 	kinds := map[string]string{}
 	for _, t := range currentConfig().Targets {
@@ -237,7 +259,7 @@ func clearClaudeDesktopAliases() {
 
 // applyClaudeDesktop 把网关写成 Claude Desktop 的 gateway 供应商。
 // 推理相关字段全部覆盖，其余键（cowork 白名单、部署模式开关、窗口状态）沿用模板。
-func applyClaudeDesktop(path, addr, key string) (string, error) {
+func applyClaudeDesktop(path, addr, key, pinned string) (string, error) {
 	top := claudeDesktopBaseProfile()
 	if raw := readOrEmpty(path); strings.TrimSpace(raw) != "" {
 		cur := map[string]json.RawMessage{}
@@ -254,7 +276,7 @@ func applyClaudeDesktop(path, addr, key string) (string, error) {
 	for _, k := range []string{"id", "uuid", "name", "profileId", "profileName"} {
 		delete(top, k)
 	}
-	slots := pickClaudeDesktopSlots()
+	slots := pickClaudeDesktopSlots(pinned)
 	if len(slots) == 0 {
 		return "", fmt.Errorf("网关里没有可用模型，先在控制台启用一个上游")
 	}
@@ -530,7 +552,7 @@ func profileClaudeDesktopContent(p *AgentProfile) (string, error) {
 	if strings.TrimSpace(key) == "" {
 		key = gatewayKey()
 	}
-	return applyClaudeDesktop(path, addr, key)
+	return applyClaudeDesktop(path, addr, key, p.Model)
 }
 
 func profileVSCodeContent(p *AgentProfile) (string, error) {

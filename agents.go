@@ -362,8 +362,10 @@ func applyOpencode(path, addr, key string) (string, error) {
 	return string(out) + "\n", nil
 }
 
-func applyEnvScript(addr, key string) string {
-	model := gatewayFirstModel()
+func applyEnvScript(addr, key, model string) string {
+	if strings.TrimSpace(model) == "" {
+		model = gatewayFirstModel()
+	}
 	// 开头带 UTF-8 BOM：Windows PowerShell 5.1 才会按 UTF-8 解析中文注释。
 	return "\ufeff" + fmt.Sprintf(`# ModelHub 通用接入环境（PowerShell）
 # 用法：在 PowerShell 里执行  . $HOME\.modelhub-env.ps1
@@ -375,19 +377,23 @@ $env:OPENAI_MODEL    = "%s"
 `, addr, key, model)
 }
 
-// buildAgentContent 生成目标文件的完整新内容。
-func buildAgentContent(a agentTarget, addr, key string) (string, error) {
+// buildAgentContent 生成目标文件的完整新内容。model 为空时用网关默认模型。
+func buildAgentContent(a agentTarget, addr, key, model string) (string, error) {
+	if strings.TrimSpace(model) == "" {
+		model = gatewayFirstModel()
+	}
 	switch a.Key {
 	case "claude":
-		return applyClaude(a.Path, addr, key, gatewayFirstModel())
+		return applyClaude(a.Path, addr, key, model)
 	case "codex":
-		return applyCodex(a.Path, addr, key, gatewayFirstModel())
+		return applyCodex(a.Path, addr, key, model)
 	case "opencode":
+		// opencode 写入的是整个模型清单，模型在客户端里自选，这里不锁死单一模型。
 		return applyOpencode(a.Path, addr, key)
 	case "env":
-		return applyEnvScript(addr, key), nil
+		return applyEnvScript(addr, key, model), nil
 	case "claude_desktop":
-		return applyClaudeDesktop(a.Path, addr, key)
+		return applyClaudeDesktop(a.Path, addr, key, model)
 	case "vscode":
 		return applyVSCode(a.Path, addr, key)
 	}
@@ -414,20 +420,98 @@ func backupOnce(path string) (string, error) {
 
 // ---------------- HTTP ----------------
 
+// modelInGateway 判断某个公共模型名在当前网关是否可用。
+func modelInGateway(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if name == gatewayFirstModel() {
+		return true
+	}
+	for _, m := range flattenModels() {
+		if m.Public == name {
+			return true
+		}
+	}
+	return false
+}
+
+// agentModelChoices 返回面板下拉可选的模型清单（公共名，含裸模型名与别名）。
+func agentModelChoices() []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, m := range flattenModels() {
+		if m.Public == "" || seen[m.Public] {
+			continue
+		}
+		seen[m.Public] = true
+		out = append(out, m.Public)
+		if len(out) >= 200 {
+			break
+		}
+	}
+	return out
+}
+
+// agentOpenPicker 标记该客户端是否在自身 UI 里就能选模型（写入的是整个模型清单）。
+func agentOpenPicker(key string) bool {
+	return key == "opencode" || key == "vscode"
+}
+
+// agentPinnedModel 读出该客户端当前实际绑定的模型，用于面板回显。
+func agentPinnedModel(a agentTarget) string {
+	if agentOpenPicker(a.Key) {
+		return ""
+	}
+	raw := readOrEmpty(a.Path)
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	switch a.Key {
+	case "claude":
+		top := map[string]json.RawMessage{}
+		if json.Unmarshal([]byte(raw), &top) != nil {
+			return ""
+		}
+		env := map[string]string{}
+		if b, ok := top["env"]; ok {
+			_ = json.Unmarshal(b, &env)
+		}
+		return env["ANTHROPIC_MODEL"]
+	case "codex":
+		head, _ := splitTomlHead(raw)
+		if m := regexp.MustCompile(`(?m)^model\s*=\s*"([^"]*)"`).FindStringSubmatch(head); len(m) == 2 {
+			return m[1]
+		}
+		return ""
+	case "env":
+		if m := regexp.MustCompile(`OPENAI_MODEL\s*=\s*"([^"]*)"`).FindStringSubmatch(raw); len(m) == 2 {
+			return m[1]
+		}
+		return ""
+	case "claude_desktop":
+		return "四槽位（sonnet/opus/fable/haiku）"
+	}
+	return ""
+}
+
 // apiAgents 列出白名单客户端及其接入状态。
 func apiAgents(w http.ResponseWriter, r *http.Request) {
 	addr := gatewayAddr()
 	out := []map[string]any{}
 	for _, a := range agentTargets() {
 		item := map[string]any{
-			"key":     a.Key,
-			"name":    a.Name,
-			"path":    a.Path,
-			"writes":  a.Writes,
-			"note":    a.Note,
-			"exists":  fileExists(a.Path),
-			"applied": agentApplied(a),
-			"backup":  fileExists(a.Path + agentBackupSuffix),
+			"key":        a.Key,
+			"name":       a.Name,
+			"path":       a.Path,
+			"writes":     a.Writes,
+			"note":       a.Note,
+			"exists":     fileExists(a.Path),
+			"applied":    agentApplied(a),
+			"backup":     fileExists(a.Path + agentBackupSuffix),
+			"pickModel":  !agentOpenPicker(a.Key),
+			"pinned":     agentPinnedModel(a),
 		}
 		out = append(out, item)
 	}
@@ -435,11 +519,12 @@ func apiAgents(w http.ResponseWriter, r *http.Request) {
 		"baseUrl": "http://" + addr + "/v1",
 		"addr":    addr,
 		"model":   gatewayFirstModel(),
+		"models":  agentModelChoices(),
 		"agents":  out,
 	})
 }
 
-// apiAgentApply 备份后写入接入配置。
+// apiAgentApply 备份后写入接入配置。可选 body：{"model":"deveco/GLM-5.3"}，不传则用网关默认模型。
 func apiAgentApply(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	a, ok := findAgentTarget(key)
@@ -447,8 +532,23 @@ func apiAgentApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "未知客户端："+key)
 		return
 	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	model := strings.TrimSpace(req.Model)
+	if model != "" && !modelInGateway(model) {
+		writeErr(w, 400, "网关里没有模型 "+model+"，先在控制台接入上游并刷新模型清单")
+		return
+	}
+	chosen := model
+	if chosen == "" {
+		chosen = gatewayFirstModel()
+	}
 	addr := gatewayAddr()
-	content, err := buildAgentContent(a, addr, gatewayKey())
+	content, err := buildAgentContent(a, addr, gatewayKey(), chosen)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -475,7 +575,7 @@ func apiAgentApply(w http.ResponseWriter, r *http.Request) {
 	}
 	// 一键配置：把 Codex 内置模型名的兜底别名一起登记，桌面版写回自家模型名也不会 404。
 	if a.Key == "codex" {
-		setCodexFallbackAliases(gatewayFirstModel(), false)
+		setCodexFallbackAliases(chosen, false)
 	}
 	writeJSON(w, 200, map[string]any{
 		"ok":      true,
@@ -484,6 +584,7 @@ func apiAgentApply(w http.ResponseWriter, r *http.Request) {
 		"auxPath": a.AuxPath,
 		"backup":  bak,
 		"applied": true,
+		"model":   chosen,
 		"note":    a.Note,
 	})
 }
