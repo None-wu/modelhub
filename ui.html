@@ -243,6 +243,12 @@ dialog.wide{width:min(720px,94vw)}
   background:var(--surface);color:var(--text);border:1px solid var(--line);
   font-family:ui-monospace,"Cascadia Code",Consolas,monospace}
 .agent-pick select:focus{outline:none;border-color:var(--brand)}
+.test-pick{display:flex;align-items:center;gap:6px;flex:1 1 200px;min-width:0}
+.test-pick select{
+  flex:1;min-width:0;padding:5px 8px;border-radius:8px;font-size:12px;
+  background:var(--surface);color:var(--text);border:1px solid var(--line);
+  font-family:ui-monospace,"Cascadia Code",Consolas,monospace}
+.test-pick select:focus{outline:none;border-color:var(--brand)}
 .profiles{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 1px}
 .chip{padding:3px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.14);
   background:rgba(255,255,255,.03);color:var(--dim);font-size:11px;cursor:pointer}
@@ -507,6 +513,8 @@ function renderStats(data){
   document.getElementById('stFail').textContent = failed ? ('失败 ' + fmtNum(failed) + ' 次') : '暂无失败';
 }
 
+const TEST_PICK = {};
+
 function renderTargets(list){
   const box = document.getElementById('targets');
   if(!list.length){
@@ -521,6 +529,13 @@ function renderTargets(list){
     ).join('');
     const total = (t.models || []).length;
     const more = total > 30 ? `<span class="chip">+${total - 30}</span>` : '';
+    const idList = (t.models || []).map(m=>m.id);
+    const picked = idList.indexOf(TEST_PICK[t.id]) >= 0 ? TEST_PICK[t.id] : (idList[0] || '');
+    const pickSel = total
+      ? `<div class="test-pick"><select id="tp_${esc(t.id)}" title="选择要测试的模型" onchange="TEST_PICK['${esc(t.id)}']=this.value">` +
+        (t.models || []).map(m=>`<option value="${esc(m.id)}"${m.id === picked ? ' selected' : ''}>${esc(m.id)}</option>`).join('') +
+        `</select></div>`
+      : '';
     const stateLine = t.lastError
       ? `<div class="meta err">上次错误（${fmtAgo(t.lastErrorAt)}）：${esc(t.lastError)}</div>`
       : (t.lastOkAt ? `<div class="meta ok">连通正常 · 最近成功 ${fmtAgo(t.lastOkAt)}</div>` : '<div class="meta">尚未测试</div>');
@@ -539,8 +554,9 @@ function renderTargets(list){
       ${stateLine}
       <div class="models">${models}${more}</div>
       <div class="row">
+        ${pickSel}
         <button class="btn sm" onclick="refreshModels('${esc(t.id)}')">刷新模型</button>
-        <button class="btn sm" onclick="testTarget('${esc(t.id)}')">测试连通</button>
+        <button class="btn sm" onclick="testTarget('${esc(t.id)}')"${total ? '' : ' disabled title="先刷新模型"'} >测试所选模型</button>
         <button class="btn sm danger" onclick="delTarget('${esc(t.id)}')">移除</button>
       </div>
     </div>`;
@@ -582,11 +598,14 @@ async function refreshModels(id){
   load();
 }
 async function testTarget(id){
-  toast('正在测试…');
-  const {ok, data} = await api('/api/targets/' + encodeURIComponent(id) + '/test', {method:'POST', body:{}});
+  const sel = document.getElementById('tp_' + id);
+  const model = sel ? sel.value : (TEST_PICK[id] || '');
+  if(model) TEST_PICK[id] = model;
+  toast(model ? ('正在测试 ' + model + ' …') : '正在测试…');
+  const {ok, data} = await api('/api/targets/' + encodeURIComponent(id) + '/test', {method:'POST', body:{model}});
   if(!ok){ toast((data && data.error && data.error.message) || '测试失败', true); return; }
   if(data.ok) toast('连通正常：' + data.model + ' · ' + data.ms + 'ms · 回复「' + (data.reply || '').slice(0,30) + '」');
-  else toast('失败 HTTP ' + data.status + '：' + (data.body || '').slice(0,160), true);
+  else toast((data.model || model || '') + ' 失败 HTTP ' + data.status + '：' + (data.body || '').slice(0,160), true);
   load();
 }
 async function delTarget(id){

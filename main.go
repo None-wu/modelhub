@@ -387,7 +387,7 @@ func apiTestTarget(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp, err := targetClient(t).Do(req)
 	if err != nil {
-		markTargetError(t.ID, err.Error())
+		markTargetError(t.ID, fmt.Sprintf("%s: %s", model, err.Error()))
 		writeErr(w, 502, "请求失败: "+err.Error())
 		return
 	}
@@ -395,8 +395,8 @@ func apiTestTarget(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	ms := time.Since(start).Milliseconds()
 	if resp.StatusCode != 200 {
-		markTargetError(t.ID, fmt.Sprintf("HTTP %d", resp.StatusCode))
-		writeJSON(w, 200, map[string]any{"ok": false, "status": resp.StatusCode, "ms": ms, "body": snippet(raw)})
+		markTargetError(t.ID, fmt.Sprintf("%s: HTTP %d", model, resp.StatusCode))
+		writeJSON(w, 200, map[string]any{"ok": false, "status": resp.StatusCode, "ms": ms, "model": model, "body": snippet(raw)})
 		return
 	}
 	markTargetOK(t.ID)
