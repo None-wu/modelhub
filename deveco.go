@@ -18,7 +18,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -426,14 +425,13 @@ func randHexNoDash(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// sessionID32：同一上游会话尽量复用 32 位 hex，便于服务端缓存。
+// sessionID32：每次请求生成新的 32 位 hex。
+// 早期实现按 X-ModelHub-Session 固定复用同一 Session-Id，实测 DevEco 上游对
+// 同一 Session-Id 的后续请求会直接返回 403 ModelServiceError（Built-in model
+// service is currently overloaded），导致 Codex 桌面版首轮之后全部失败、重试
+// 也全部失败。改为每次随机，牺牲少量服务端缓存命中换取可用性。
 func sessionID32(req *http.Request) string {
-	sid := req.Header.Get("X-ModelHub-Session")
-	if sid == "" {
-		return randHexNoDash(16)
-	}
-	sum := sha256.Sum256([]byte(sid))
-	return hex.EncodeToString(sum[:16])
+	return randHexNoDash(16)
 }
 
 func DevecoHTTPClient(proxy string, timeout time.Duration) *http.Client {
