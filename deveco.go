@@ -18,6 +18,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -400,6 +402,9 @@ type devecoTransport struct {
 }
 
 func (t *devecoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := DevecoGateWait(req.Context()); err != nil {
+		return nil, err
+	}
 	tok, err := DevecoAccessToken(req.Context(), t.proxy)
 	if err != nil {
 		return nil, fmt.Errorf("DevEco 登录态不可用: %w", err)
@@ -413,6 +418,7 @@ func (t *devecoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone.Header.Set("lang", "en")
 	clone.Header.Set("Chat-Id", randHexNoDash(16))
 	clone.Header.Set("Session-Id", sessionID32(clone))
+	clone.Header.Del("X-ModelHub-Session")
 	clone.Header.Del("x-api-key")
 	return t.base.RoundTrip(clone)
 }
@@ -425,13 +431,81 @@ func randHexNoDash(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// sessionID32：每次请求生成新的 32 位 hex。
-// 早期实现按 X-ModelHub-Session 固定复用同一 Session-Id，实测 DevEco 上游对
-// 同一 Session-Id 的后续请求会直接返回 403 ModelServiceError（Built-in model
-// service is currently overloaded），导致 Codex 桌面版首轮之后全部失败、重试
-// 也全部失败。改为每次随机，牺牲少量服务端缓存命中换取可用性。
+// sessionID32：决定上游 Session-Id。
+// DevEco 上游存在两条互相冲突的限制：
+//  1. 同一 Session-Id 复用过多会被判 403 ModelServiceError（overloaded）；
+//  2. 新建会话过密会被判 403 UserSessionLimitExceeded（New session request rate exceeded）。
+//
+// 每次请求都随机会把一条 turn 内的多次请求（工具循环/重试）全部算作新会话，几轮就撞上
+// 限制 2，表现为 Codex 桌面版 turn 中途“突然暂停”。
+// 因此按时间窗轮换：同一窗口内复用同一 Session-Id（降低新会话创建率），窗口到期后换新
+// （规避限制 1）。窗口长度由 MODELHUB_SESSION_TTL（秒，默认 300）控制；请求头
+// X-ModelHub-Session 可显式指定锚点，便于按客户端会话区分。
 func sessionID32(req *http.Request) string {
-	return randHexNoDash(16)
+	ttl := 300
+	if v := strings.TrimSpace(os.Getenv("MODELHUB_SESSION_TTL")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			ttl = n
+		}
+	}
+	anchor := strings.TrimSpace(req.Header.Get("X-ModelHub-Session"))
+	if anchor == "" {
+		anchor = "modelhub"
+	}
+	window := time.Now().Unix() / int64(ttl)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d", anchor, window)))
+	return hex.EncodeToString(sum[:16])
+}
+
+// DevecoGateWait 对发往 DevEco MaaS 的请求做全局节流。
+// 实测该上游按账号做固定窗口限流：连续 5 次请求后即返回 403
+// UserSessionLimitExceeded（New session request rate exceeded），约 50 秒后恢复，
+// 恢复速度约每 10 秒 1 次。Codex 一条 turn 内工具循环会连续发多次请求，一旦撞上
+// 限流，整条 turn 以 response.failed 结束，桌面版表现为“跑到一半突然暂停”。
+// 这里改为在网关侧排队平滑发送，用变慢换不断流。间隔由 MODELHUB_DEVECO_INTERVAL
+// （秒，默认 12）控制，设为 0 可关闭节流。
+var devecoGate struct {
+	mu   sync.Mutex
+	next time.Time
+}
+
+func devecoInterval() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("MODELHUB_DEVECO_INTERVAL")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			if f <= 0 {
+				return 0
+			}
+			return time.Duration(f * float64(time.Second))
+		}
+	}
+	return 12 * time.Second
+}
+
+func DevecoGateWait(ctx context.Context) error {
+	iv := devecoInterval()
+	if iv <= 0 {
+		return nil
+	}
+	devecoGate.mu.Lock()
+	now := time.Now()
+	if devecoGate.next.Before(now) {
+		devecoGate.next = now
+	}
+	at := devecoGate.next
+	devecoGate.next = at.Add(iv)
+	devecoGate.mu.Unlock()
+	d := time.Until(at)
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func DevecoHTTPClient(proxy string, timeout time.Duration) *http.Client {
