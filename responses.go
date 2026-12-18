@@ -847,6 +847,13 @@ func (e *respEmitter) fail(msg string) {
 	if e.w == nil {
 		return
 	}
+	// Codex 等 Responses 客户端只认 response.completed / response.failed 这类终态事件，
+	// 只发 error 会让客户端把上游报错说成“流在完成前断开”，因此这里补发 response.failed。
+	e.emit("response.failed", map[string]any{
+		"type":     "response.failed",
+		"response": e.responseObj("failed", e.output()),
+		"error":    map[string]any{"code": "upstream_error", "message": msg},
+	})
 	e.emit("error", map[string]any{"type": "error", "code": "upstream_error", "message": msg})
 }
 
@@ -1114,7 +1121,8 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	stopKeepalive()
 
 	if streamErr != "" {
-		markTargetError(t.ID, "上游返回错误事件")
+		// 把上游返回的原始错误片段写进目标错误，便于在面板直接看到真实原因。
+		markTargetError(t.ID, "上游返回错误事件: "+snippet([]byte(streamErr)))
 		recordUsage(t.ID, upstream, false, in.Stream, time.Since(start), 0, 0)
 		if !streamStarted {
 			writeErr(w, 502, "上游返回错误事件: "+streamErr)
