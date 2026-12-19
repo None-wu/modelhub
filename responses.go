@@ -263,9 +263,12 @@ func detectToolLoop(msgs []map[string]any) (int, string) {
 		outs[id] = s
 	}
 	type call struct{ sig, out string }
-	var seq []call
-	for _, m := range msgs {
-		raw, _ := m["tool_calls"].([]any)
+	callsOf := func(m map[string]any) ([]call, bool) {
+		raw, ok := m["tool_calls"].([]any)
+		if !ok || len(raw) == 0 {
+			return nil, false
+		}
+		var out []call
 		for _, item := range raw {
 			tc, _ := item.(map[string]any)
 			if tc == nil {
@@ -275,8 +278,27 @@ func detectToolLoop(msgs []map[string]any) (int, string) {
 			fn, _ := tc["function"].(map[string]any)
 			name, _ := fn["name"].(string)
 			args, _ := fn["arguments"].(string)
-			seq = append(seq, call{sig: name + "|" + normalizeToolArgs(args), out: outs[id]})
+			out = append(out, call{sig: name + "|" + normalizeToolArgs(args), out: outs[id]})
 		}
+		return out, true
+	}
+	// 只统计紧贴历史末尾的那一段连续工具循环。若中间被用户消息或纯文本回复
+	// 打断，说明已经是新一轮对话，旧历史里的空调用不能再触发熔断，
+	// 否则该会话会被永久禁掉工具、退化成只会说话不干活。
+	var blocks [][]call
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i]["role"] == "tool" {
+			continue
+		}
+		calls, ok := callsOf(msgs[i])
+		if !ok {
+			break
+		}
+		blocks = append(blocks, calls)
+	}
+	var seq []call
+	for i := len(blocks) - 1; i >= 0; i-- {
+		seq = append(seq, blocks[i]...)
 	}
 	cnt, last := 0, ""
 	for i := len(seq) - 1; i >= 0; i-- {
