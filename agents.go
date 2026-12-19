@@ -98,6 +98,46 @@ type agentTarget struct {
 	AuxPath string `json:"auxPath,omitempty"` // 需要同步写出的辅助配置文件
 	Writes  string `json:"writes"`            // 写入内容说明
 	Note    string `json:"note,omitempty"`
+	// Manual 表示该客户端无法由本程序安全写入（配置在账号侧/云端下发），
+	// 只在面板上给出可复制的接入参数，由用户在客户端界面里添加。
+	Manual bool `json:"manual,omitempty"`
+}
+
+// workbuddyModelsDir 探测 WorkBuddy 的模型清单目录。
+// WorkBuddy 是 Electron 客户端，便携安装时数据放在安装盘的 data\.workbuddy 下；
+// 常规安装才会落到 %APPDATA%\WorkBuddy 或 %LOCALAPPDATA%\workbuddy。
+func workbuddyModelsPath(home string) string {
+	cands := []string{
+		`E:\WorkBuddy\data\.workbuddy\models.json`,
+		filepath.Join(home, "AppData", "Roaming", "WorkBuddy", "models.json"),
+		filepath.Join(home, "AppData", "Local", "workbuddy", "models.json"),
+		filepath.Join(home, ".workbuddy", "models.json"),
+	}
+	for _, p := range cands {
+		if fileExists(p) {
+			return p
+		}
+	}
+	for _, p := range cands {
+		if st, err := os.Stat(filepath.Dir(p)); err == nil && st.IsDir() {
+			return p
+		}
+	}
+	return cands[0]
+}
+
+// traeStoragePath 只用来判断 Trae 是否装过：它的模型清单在 state.vscdb 里由账号侧下发。
+func traeStoragePath(home string) string {
+	cands := []string{
+		filepath.Join(home, "AppData", "Roaming", "Trae CN", "User", "globalStorage", "state.vscdb"),
+		filepath.Join(home, "AppData", "Roaming", "Trae", "User", "globalStorage", "state.vscdb"),
+	}
+	for _, p := range cands {
+		if fileExists(p) {
+			return p
+		}
+	}
+	return cands[0]
 }
 
 func agentTargets() []agentTarget {
@@ -155,6 +195,23 @@ func agentTargets() []agentTarget {
 		Writes: "chatLanguageModels.json：vendor=customendpoint 的 provider + 模型端点 + Authorization",
 		Note:   "参考 cc-switch 的做法：只替换名为 ModelHub 的那一组，其它 BYOK provider 原样保留。",
 	})
+	// WorkBuddy：模型清单就是一个本地 JSON 数组，可以安全增量写入。
+	list = append(list, agentTarget{
+		Key:    "workbuddy",
+		Name:   "WorkBuddy",
+		Path:   workbuddyModelsPath(home),
+		Writes: "models.json 里替换/追加 name 以 ModelHub 开头的模型项：id / url / apiKey / 上下文长度",
+		Note:   "只动 ModelHub 自己那一项，本地 Ollama 等其它模型条目原样保留；写入前留 .modelhub-bak 备份。",
+	})
+	// Trae CN：自定义模型登记在账号侧，随状态库同步下发，本地直写会被覆盖，只给参数。
+	list = append(list, agentTarget{
+		Key:    "trae",
+		Name:   "Trae CN（自定义模型）",
+		Path:   traeStoragePath(home),
+		Writes: "Trae「设置 → 模型 → 自定义模型」里添加：接口地址 http://<网关>/v1/chat/completions、API Key、模型 ID",
+		Note:   "Trae 的自定义模型属于账号配置并由服务端下发到 state.vscdb，直接改本地库会被同步覆盖，所以这里只提供可复制的参数。",
+		Manual: true,
+	})
 	return list
 }
 
@@ -194,6 +251,10 @@ func agentApplied(a agentTarget) bool {
 		return strings.Contains(s, "inferenceGatewayBaseUrl")
 	case "vscode":
 		return strings.Contains(s, vscodeOwnFlag)
+	case "workbuddy":
+		return strings.Contains(s, workbuddyModelName)
+	case "trae":
+		return false // 账号侧配置，本地无法判定
 	}
 	return true
 }
@@ -362,6 +423,44 @@ func applyOpencode(path, addr, key string) (string, error) {
 	return string(out) + "\n", nil
 }
 
+// workbuddyModelName 是写进 WorkBuddy models.json 的条目名前缀，用于识别与替换。
+const workbuddyModelName = "ModelHub"
+
+// applyWorkBuddy 在模型数组里替换/追加 ModelHub 条目，其它本地模型原样保留。
+// WorkBuddy 的 models.json 是 [{id,name,vendor,apiKey,url,maxInputTokens,maxOutputTokens,...}]。
+func applyWorkBuddy(path, addr, key, model string) (string, error) {
+	items := []map[string]any{}
+	if raw := strings.TrimSpace(readOrEmpty(path)); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			return "", fmt.Errorf("%s 不是合法的模型数组 JSON，未写入：%v", path, err)
+		}
+	}
+	kept := make([]map[string]any, 0, len(items)+1)
+	for _, it := range items {
+		name, _ := it["name"].(string)
+		if strings.HasPrefix(name, workbuddyModelName) {
+			continue // 旧的 ModelHub 项先摘掉，按当前选择重写
+		}
+		kept = append(kept, it)
+	}
+	kept = append(kept, map[string]any{
+		"id":               model,
+		"name":             workbuddyModelName + " · " + model,
+		"vendor":           "Custom",
+		"apiKey":           key,
+		"url":              "http://" + addr + "/v1/chat/completions",
+		"maxInputTokens":   128000,
+		"maxOutputTokens":  32768,
+		"supportsToolCall": true,
+		"supportsImages":   false,
+	})
+	out, err := json.MarshalIndent(kept, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(out) + "\n", nil
+}
+
 func applyEnvScript(addr, key, model string) string {
 	if strings.TrimSpace(model) == "" {
 		model = gatewayFirstModel()
@@ -396,6 +495,8 @@ func buildAgentContent(a agentTarget, addr, key, model string) (string, error) {
 		return applyClaudeDesktop(a.Path, addr, key, model)
 	case "vscode":
 		return applyVSCode(a.Path, addr, key)
+	case "workbuddy":
+		return applyWorkBuddy(a.Path, addr, key, model)
 	}
 	return "", fmt.Errorf("未知客户端：%s", a.Key)
 }
@@ -492,6 +593,19 @@ func agentPinnedModel(a agentTarget) string {
 		return ""
 	case "claude_desktop":
 		return claudeDesktopBoundModel()
+	case "workbuddy":
+		var items []map[string]any
+		if json.Unmarshal([]byte(raw), &items) != nil {
+			return ""
+		}
+		for _, it := range items {
+			if name, _ := it["name"].(string); strings.HasPrefix(name, workbuddyModelName) {
+				if id, _ := it["id"].(string); id != "" {
+					return id
+				}
+			}
+		}
+		return ""
 	}
 	return ""
 }
@@ -502,16 +616,17 @@ func apiAgents(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for _, a := range agentTargets() {
 		item := map[string]any{
-			"key":        a.Key,
-			"name":       a.Name,
-			"path":       a.Path,
-			"writes":     a.Writes,
-			"note":       a.Note,
-			"exists":     fileExists(a.Path),
-			"applied":    agentApplied(a),
-			"backup":     fileExists(a.Path + agentBackupSuffix),
-			"pickModel":  !agentOpenPicker(a.Key),
-			"pinned":     agentPinnedModel(a),
+			"key":       a.Key,
+			"name":      a.Name,
+			"path":      a.Path,
+			"writes":    a.Writes,
+			"note":      a.Note,
+			"exists":    fileExists(a.Path),
+			"applied":   agentApplied(a),
+			"backup":    fileExists(a.Path + agentBackupSuffix),
+			"pickModel": !agentOpenPicker(a.Key) && !a.Manual,
+			"pinned":    agentPinnedModel(a),
+			"manual":    a.Manual,
 		}
 		out = append(out, item)
 	}
@@ -519,6 +634,7 @@ func apiAgents(w http.ResponseWriter, r *http.Request) {
 		"baseUrl": "http://" + addr + "/v1",
 		"addr":    addr,
 		"model":   gatewayFirstModel(),
+		"apiKey":  gatewayKey(),
 		"models":  agentModelChoices(),
 		"agents":  out,
 	})
@@ -530,6 +646,10 @@ func apiAgentApply(w http.ResponseWriter, r *http.Request) {
 	a, ok := findAgentTarget(key)
 	if !ok {
 		writeErr(w, 400, "未知客户端："+key)
+		return
+	}
+	if a.Manual {
+		writeErr(w, 400, a.Name+" 的模型配置在账号侧，需要在该客户端界面里手动添加（面板已给出参数）")
 		return
 	}
 	var req struct {
@@ -595,6 +715,10 @@ func apiAgentRollback(w http.ResponseWriter, r *http.Request) {
 	a, ok := findAgentTarget(key)
 	if !ok {
 		writeErr(w, 400, "未知客户端："+key)
+		return
+	}
+	if a.Manual {
+		writeErr(w, 400, a.Name+" 由客户端自身管理，本程序不写入也不还原")
 		return
 	}
 	bak := a.Path + agentBackupSuffix

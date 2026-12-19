@@ -742,7 +742,7 @@ async function loadAgents(){
       : ' · 还没有可用模型，建议先接入上游');
   // 每个客户端的档案一起取，用于渲染切换条
   agentProfiles = {};
-  await Promise.all((data.agents || []).map(async a=>{
+  await Promise.all((data.agents || []).filter(a=>!a.manual).map(async a=>{
     const p = await api('/api/agents/' + encodeURIComponent(a.key) + '/profiles');
     agentProfiles[a.key] = p.ok ? p.data : null;
   }));
@@ -757,26 +757,42 @@ function renderAgents(){
   box.querySelectorAll('select[id^="am_"]').forEach(s=>{ prev[s.id.slice(3)] = s.value; });
   const models = (agentData && agentData.models) || [];
   box.innerHTML = list.map(a=>{
-    const tag = a.applied
-      ? '<span class="tag openai">已接入</span>'
-      : (a.exists ? '<span class="tag">未接入</span>' : '<span class="tag">无配置文件</span>');
-    const btn = a.applied
-      ? `<button class="btn sm" onclick="applyAgent('${a.key}')">重新写入配置</button>` +
-        `<button class="btn sm" onclick="rollbackAgent('${a.key}')">还原配置</button>`
-      : `<button class="btn sm primary" onclick="applyAgent('${a.key}')">用所选模型接入</button>`;
+    const tag = a.manual
+      ? '<span class="tag">界面手动添加</span>'
+      : (a.applied
+          ? '<span class="tag openai">已接入</span>'
+          : (a.exists ? '<span class="tag">未接入</span>' : '<span class="tag">无配置文件</span>'));
+    const btn = a.manual
+      ? ''
+      : (a.applied
+          ? `<button class="btn sm" onclick="applyAgent('${a.key}')">重新写入配置</button>` +
+            `<button class="btn sm" onclick="rollbackAgent('${a.key}')">还原配置</button>`
+          : `<button class="btn sm primary" onclick="applyAgent('${a.key}')">用所选模型接入</button>`);
     return `<div class="agent-row${a.applied ? ' on' : ''}">
       <div class="agent-top"><b>${esc(a.name)}</b>${tag}</div>
       <div class="agent-path">${esc(a.path)}</div>
       <div class="agent-writes">${esc(a.writes)}</div>
       ${a.note ? `<div class="agent-note">${esc(a.note)}</div>` : ''}
+      ${manualParams(a)}
       ${modelPicker(a, models, prev[a.key])}
       ${profileRow(a)}
       <div class="agent-actions">${btn}${a.backup ? '<span class="agent-note">已有备份</span>' : ''}</div>
     </div>`;
   }).join('');
 }
+// manualParams 给"只能界面添加"的客户端直接列出可复制的接入参数。
+function manualParams(a){
+  if(!a.manual || !agentData) return '';
+  const base = (agentData.baseUrl || 'http://' + (agentData.addr || '127.0.0.1:9400') + '/v1') + '/chat/completions';
+  const row = (k, v) =>
+    `<div class="agent-path">${k}：<span class="mono">${esc(v)}</span></div>`;
+  return row('接口地址', base) +
+    row('API Key', agentData.apiKey || '（取网关 API Key）') +
+    row('模型 ID', agentData.model || '（先在控制台接上游）');
+}
 // modelPicker 渲染"接入用哪个模型"的下拉；客户端自己带模型选择的（opencode / vscode）只显示说明。
 function modelPicker(a, models, prevPick){
+  if(a.manual) return '';
   if(!a.pickModel){
     const pinned = a.pinned ? ` · 当前 ${esc(a.pinned)}` : '';
     return `<div class="agent-pick"><label>模型</label>` +
