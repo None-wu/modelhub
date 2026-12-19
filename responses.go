@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -193,6 +194,109 @@ func collectInputTools(in *resRequest) {
 			in.Tools = append(in.Tools, it.Tools...)
 		}
 	}
+}
+
+// loopMinRepeat 连续多少次"同参数 + 空输出"的工具调用算作空转。
+func loopMinRepeat() int {
+	if v := strings.TrimSpace(os.Getenv("MODELHUB_LOOP_MIN_REPEAT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 2 {
+			return n
+		}
+	}
+	return 5
+}
+
+// loopBreakDisabled 置 MODELHUB_LOOP_BREAK=off 可关闭空转熔断。
+func loopBreakDisabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("MODELHUB_LOOP_BREAK")), "off")
+}
+
+// dropNoiseKeys 丢掉工具参数里只影响展示、不影响行为的字段（title 等）。
+// 客户端每轮给同样的空调用换一个标题，参数原文因此永不相等，必须先归一化。
+func dropNoiseKeys(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, child := range t {
+			if k == "title" || k == "description" {
+				delete(t, k)
+				continue
+			}
+			dropNoiseKeys(child)
+		}
+	case []any:
+		for _, it := range t {
+			dropNoiseKeys(it)
+		}
+	}
+}
+
+func normalizeToolArgs(raw string) string {
+	var v any
+	if json.Unmarshal([]byte(raw), &v) != nil {
+		return strings.Join(strings.Fields(raw), "")
+	}
+	dropNoiseKeys(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return strings.Join(strings.Fields(raw), "")
+	}
+	return strings.Join(strings.Fields(string(b)), "")
+}
+
+// emptyToolOutput 判断一次工具调用的输出是否"没有任何实质内容"，
+// 例如 node_repl 空执行只有 "Wall time: 0.02 seconds\nOutput:"。
+func emptyToolOutput(s string) bool {
+	compact := strings.Join(strings.Fields(s), "")
+	return len([]rune(compact)) < 40
+}
+
+// detectToolLoop 从 chat 历史尾部统计连续同签名的空调用次数。
+// 返回次数与被重复的工具名。hit < loopMinRepeat() 表示正常。
+func detectToolLoop(msgs []map[string]any) (int, string) {
+	outs := map[string]string{}
+	for _, m := range msgs {
+		if m["role"] != "tool" {
+			continue
+		}
+		id, _ := m["tool_call_id"].(string)
+		s, _ := m["content"].(string)
+		outs[id] = s
+	}
+	type call struct{ sig, out string }
+	var seq []call
+	for _, m := range msgs {
+		raw, _ := m["tool_calls"].([]any)
+		for _, item := range raw {
+			tc, _ := item.(map[string]any)
+			if tc == nil {
+				continue
+			}
+			id, _ := tc["id"].(string)
+			fn, _ := tc["function"].(map[string]any)
+			name, _ := fn["name"].(string)
+			args, _ := fn["arguments"].(string)
+			seq = append(seq, call{sig: name + "|" + normalizeToolArgs(args), out: outs[id]})
+		}
+	}
+	cnt, last := 0, ""
+	for i := len(seq) - 1; i >= 0; i-- {
+		if !emptyToolOutput(seq[i].out) {
+			break
+		}
+		if cnt == 0 {
+			cnt, last = 1, seq[i].sig
+			continue
+		}
+		if seq[i].sig != last {
+			break
+		}
+		cnt++
+	}
+	name := last
+	if idx := strings.Index(last, "|"); idx > 0 {
+		name = last[:idx]
+	}
+	return cnt, name
 }
 
 // resContentText 从 message content 里取出首段非空文本，兼容 string 与分片数组两种写法。
@@ -953,9 +1057,25 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	msgs := responsesMessages(&in)
+	// 上游模型在长工具回合里会退化成"反复发同一个空调用、换着标题说完成了"，
+	// 这里在转发前识别该模式并强制本次收尾，否则循环会一直烧上游配额。
+	loopRepeat, loopTool := detectToolLoop(msgs)
+	loopBroken := loopRepeat >= loopMinRepeat() && !loopBreakDisabled()
+	if loopBroken {
+		log.Printf("[loop-guard] 连续 %d 次空调用（%s），本次请求强制文字收尾", loopRepeat, loopTool)
+		msgs = append(msgs, map[string]any{
+			"role": "system",
+			"content": fmt.Sprintf(
+				"[loop-guard] 你已经连续 %d 次发起完全相同、且没有任何输出的工具调用（%s），它不会再带来新信息。"+
+					"必须立刻停止调用工具，直接用文字给出最终结论：已完成的事项、关键结果、仍未完成的部分。",
+				loopRepeat, loopTool),
+		})
+	}
+
 	payload := map[string]any{
 		"model":    upstream,
-		"messages": responsesMessages(&in),
+		"messages": msgs,
 		"stream":   true,
 	}
 	if in.MaxOutputTokens > 0 {
@@ -976,6 +1096,13 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		if in.ParallelTool != nil {
 			payload["parallel_tool_calls"] = *in.ParallelTool
 		}
+	}
+	if loopBroken {
+		// 本次不给工具：上游无工具可用，只能输出文字，效果等同强制收尾，
+		// 又不必依赖上游是否支持 tool_choice=none。
+		delete(payload, "tools")
+		delete(payload, "tool_choice")
+		delete(payload, "parallel_tool_calls")
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
@@ -1111,7 +1238,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	// 这种情况客户端只会看到一句话然后任务结束，用 tool_choice=required 强推一次，
 	// 重放仍失败则沿用第一轮结果。
 	retried := false
-	if streamErr == "" && len(tools) > 0 && len(em.calls) == 0 &&
+	if streamErr == "" && !loopBroken && len(tools) > 0 && len(em.calls) == 0 &&
 		strings.TrimSpace(em.text.String()) != "" && !toolChoiceDisabled(in.ToolChoice) {
 		if em2, e2, err2 := runUpstream(true, newRespEmitter(in.Model, nil, nil)); err2 == nil && e2 == "" && len(em2.calls) > 0 {
 			em, streamErr, retried = em2, "", true
