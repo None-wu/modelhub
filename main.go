@@ -122,11 +122,44 @@ func apiAuth(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// adminAuth 已取消登录密钥校验：面板与本机管理接口不再需要密码。
-// 服务仅监听 127.0.0.1，本机浏览器直接打开即可管理；hub.json 的 adminKey 字段保留
-// 仅为兼容旧配置，不再参与鉴权。对外开放 /v1 的 API Key 校验（apiAuth）保持不变。
+// adminAuth：本机回环免密，非本机访问管理接口必须携带 adminKey。
+// 背景：listen 放开到 0.0.0.0 后，/api/* 会对虚拟机与局域网可达，而 /api/state
+// 会回显各 target 的配置（含上游凭据来源），不校验等于把上游密钥交出去。
+// 因此恢复为：RemoteAddr 属于回环地址时直接放行（本机面板无感），
+// 其余来源需带 X-Admin-Key / Authorization: Bearer / ?adminKey=。
 func adminAuth(h http.HandlerFunc) http.HandlerFunc {
-	return h
+	return func(w http.ResponseWriter, r *http.Request) {
+		if isLoopback(r) {
+			h(w, r)
+			return
+		}
+		cfg := currentConfig()
+		key := strings.TrimSpace(r.Header.Get("x-admin-key"))
+		if key == "" {
+			key = strings.TrimSpace(strings.TrimPrefix(r.Header.Get("authorization"), "Bearer "))
+		}
+		if key == "" {
+			key = strings.TrimSpace(r.URL.Query().Get("adminKey"))
+		}
+		if cfg.AdminKey != "" && key == cfg.AdminKey {
+			h(w, r)
+			return
+		}
+		writeErr(w, 401, "管理接口需要管理员密钥（hub.json 的 adminKey）")
+	}
+}
+
+// isLoopback 判断请求是否来自本机回环地址。
+func isLoopback(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ---------------- 管理 API ----------------
