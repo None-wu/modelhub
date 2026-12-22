@@ -4,7 +4,7 @@
 供 Codex CLI、Claude Code 以及任何支持自定义 base_url 的程序共用；同时提供管理面板，用于上游开关、模型刷新、连通测试和用量统计。
 
 ## 功能
-
+**作者因为使用反代DecECO被封账号了，该项目先暂停维护**
 - **统一模型清单**：自动探测本机已登录软件（DevEco / Codex / Claude Code / Gemini / opencode）里可用的模型，按上游统一登记、别名解析与刷新。
 - **兼容接口出口**：`/v1/models`、`/v1/chat/completions`（含 SSE 流式）、`/v1/responses`、`/v1/messages`。
 - **客户端一键接入**：Claude Code、Codex CLI、opencode、通用环境变量脚本，以及 Claude Desktop、VS Code Copilot Chat。
